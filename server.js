@@ -9,7 +9,6 @@ import { verifySupabaseConnection } from './config/supabase.js';
 import securityMiddleware from './middleware/security.middleware.js';
 import { handleValidationErrors } from './middleware/validation.middleware.js';
 import authRoutes from './routes/auth.routes.js';
-import uploadRoutes from './routes/upload.routes.js';
 import documentRoutes from './routes/document.routes.js';
 import inquiriesRoutes, { publicRouter as inquiriesPublicRoutes } from './routes/inquiries.routes.js';
 import packagesRoutes    from './routes/packages/packages.route.js';
@@ -243,7 +242,6 @@ app.get('/cors-test', (req, res) => {
 // API ROUTES
 // ===========================================
 app.use('/api/auth', authRoutes);
-app.use('/api/upload', uploadRoutes);
 app.use('/api/documents', documentRoutes);
 app.use('/api/packages', packagesRoutes);
 // Guest (unauthenticated) custom-request routes must be reachable without a
@@ -317,7 +315,6 @@ app.get('/', (req, res) => {
     version: '1.0.0',
     endpoints: {
       auth: '/api/auth',
-      upload: '/api/upload',
       documents: '/api/documents',
       health: '/health',
       corsTest: '/cors-test'
