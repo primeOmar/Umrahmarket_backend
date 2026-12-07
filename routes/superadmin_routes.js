@@ -10,6 +10,9 @@ import {
 
 import PDFDocument from 'pdfkit';
 import accountingRouter from './accounting.routes.js';
+import {
+  loadFinancials, financialsFor, providerFigures, providerApiFields, manualDisburseRefusal, receiptLines,
+} from '../services/payments/accountingOverlay.js';
 import blogRouter from './blog.routes.js';
 import taskRouter from './task.routes.js';
 import whatsappAdminRouter from './whatsappRoutes.js';
@@ -2128,14 +2131,20 @@ router.get('/accounting/transactions', authenticateSuperadmin, async (req, res) 
       }
     }
 
+    // Paystack / Safaricom rows use their frozen snapshot; legacy rows are untouched.
+    const finMap = await loadFinancials((payments ?? []).map(p => p.id));
+
     const results = (payments ?? []).map(p => {
-      const amount     = Number(p.amount_kes ?? 0);
-      const pct        = Number(p.package?.profit_percentage ?? DEFAULT_PROFIT_PERCENTAGE);
-      const profit     = Math.round((amount * pct) / 100 * 100) / 100;
-      const agentShare = Math.round((amount - profit) * 100) / 100;
+      const fin        = finMap.get(p.id);
+      const pf         = fin ? providerFigures(fin, p) : null;
+      const amount     = pf ? pf.kes.gross : Number(p.amount_kes ?? 0);
+      const pct        = pf ? pf.commissionRatePct : Number(p.package?.profit_percentage ?? DEFAULT_PROFIT_PERCENTAGE);
+      const profit     = pf ? pf.kes.commission : Math.round((amount * pct) / 100 * 100) / 100;
+      const agentShare = pf ? pf.agentShareKes : Math.round((amount - profit) * 100) / 100;
       const agent      = p.package?.agent;
       const client     = clientMap.get(p.user_id) ?? null;
       return {
+        ...(pf ? providerApiFields(pf) : {}),
         id:               p.id,
         packageId:        p.package_id,
         packageName:      p.package?.name ?? '\u2014',
@@ -2175,6 +2184,8 @@ router.post('/accounting/transactions/:id/disburse', authenticateSuperadmin, asy
       .single();
     if (fetchErr || !payment) return res.status(404).json({ success: false, message: 'Transaction not found' });
     if (payment.status !== 'SUCCESS') return res.status(422).json({ success: false, message: 'Payment is not successful' });
+    const fin = await financialsFor(id);
+    if (fin) return res.status(409).json({ success: false, code: 'PROVIDER_SETTLED', message: manualDisburseRefusal(fin) });
     if (payment.disbursed) return res.status(409).json({ success: false, message: 'Already disbursed' });
 
     const { error: updateErr } = await supabase
@@ -2205,7 +2216,7 @@ router.get('/accounting/transactions/:id/receipt', authenticateSuperadmin, async
     const { data: payment, error: fetchErr } = await supabase
       .from('payments')
       .select(`
-        id, amount_kes, status, paid_at, disbursed, disbursed_at, mpesa_ref,
+        id, amount_kes, fx_rate_used, status, paid_at, disbursed, disbursed_at, mpesa_ref,
         package:packages(id, name, profit_percentage,
           agent:profiles!packages_created_by_fkey(first_name, last_name, email, agent_number)),
         client:profiles(first_name, last_name, email)
@@ -2267,7 +2278,13 @@ router.get('/accounting/transactions/:id/receipt', authenticateSuperadmin, async
     const tableTop = Math.max(y1, y2) + 20;
     doc.rect(col1, tableTop, doc.page.width - 120, 22).fill('#F8FAFC');
     doc.fontSize(8).font('Helvetica-Bold').fill('#475569').text('FINANCIAL BREAKDOWN', col1 + 8, tableTop + 7);
-    const rows = [
+    const fin = await financialsFor(id);
+    const rows = fin
+      ? receiptLines(providerFigures(fin, payment)).map(l => ({
+          label: l.label, bold: !!l.bold,
+          value: `KES ${Number(l.value ?? 0).toLocaleString('en-KE', { minimumFractionDigits: 2 })}`,
+        }))
+      : [
       { label: 'Package Revenue (Client Paid)', value: `KES ${amount.toLocaleString('en-KE', { minimumFractionDigits: 2 })}`,     bold: false },
       { label: `Platform Fee (${pct}%)`,         value: `KES ${profit.toLocaleString('en-KE',  { minimumFractionDigits: 2 })}`,     bold: false },
       { label: 'Agent Disbursement',             value: `KES ${agentShare.toLocaleString('en-KE', { minimumFractionDigits: 2 })}`, bold: true  },
@@ -2311,7 +2328,7 @@ router.post('/accounting/transactions/:id/email', authenticateSuperadmin, async 
     const { data: payment, error: fetchErr } = await supabase
       .from('payments')
       .select(`
-        id, amount_kes, status, paid_at, disbursed, mpesa_ref,
+        id, amount_kes, fx_rate_used, status, paid_at, disbursed, mpesa_ref,
         package:packages(name, profit_percentage,
           agent:profiles!packages_created_by_fkey(first_name, last_name, email)),
         client:profiles(first_name, last_name, email)
@@ -2324,6 +2341,7 @@ router.post('/accounting/transactions/:id/email', authenticateSuperadmin, async 
       return res.status(422).json({ success: false, message: 'No valid recipient email provided' });
 
     const DEFAULT_PROFIT_PERCENTAGE = Number(process.env.PLATFORM_PROFIT_PERCENTAGE ?? 10);
+    const fin = await financialsFor(id);
     const pdfBuffer = await new Promise((resolve, reject) => {
       const doc = new PDFDocument({ size: 'A4', margin: 60 });
       const chunks = [];
@@ -2346,11 +2364,22 @@ router.post('/accounting/transactions/:id/email', authenticateSuperadmin, async 
       doc.text(`Agent:        ${agentName}`, 60, 180);
       doc.text(`Payment Date: ${payment.paid_at ? new Date(payment.paid_at).toLocaleDateString('en-KE') : '\u2014'}`, 60, 200);
       doc.moveTo(60, 230).lineTo(535, 230).stroke('#E2E8F0');
+      let footY = 320;
+      if (fin) {
+        let ly = 245;
+        for (const l of receiptLines(providerFigures(fin, payment))) {
+          doc.font(l.bold ? 'Helvetica-Bold' : 'Helvetica')
+            .text(`${l.label}: KES ${Number(l.value ?? 0).toLocaleString('en-KE', { minimumFractionDigits: 2 })}`, 60, ly);
+          ly += 20;
+        }
+        footY = ly + 15;
+      } else {
       doc.text(`Revenue:           KES ${amount.toLocaleString('en-KE', { minimumFractionDigits: 2 })}`, 60, 245);
       doc.text(`Platform Fee(${pct}%): KES ${profit.toLocaleString('en-KE',  { minimumFractionDigits: 2 })}`, 60, 265);
       doc.font('Helvetica-Bold').text(`Agent Disbursement: KES ${agentShare.toLocaleString('en-KE', { minimumFractionDigits: 2 })}`, 60, 285);
+      }
       doc.font('Helvetica').fontSize(9).fill('#64748B')
-        .text(payment.disbursed ? 'Funds have been disbursed to this agent.' : 'Disbursement is still pending.', 60, 320);
+        .text(payment.disbursed ? 'Funds have been disbursed to this agent.' : 'Disbursement is still pending.', 60, footY);
       doc.end();
     });
 

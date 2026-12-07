@@ -16,6 +16,10 @@ import packagesRoutes    from './routes/packages/packages.route.js';
 import favouritesRoutes from './routes/packages/favourites.route.js';
 import mpesaRoutes from './routes/mpesa.routes.js';
 import cardRoutes  from './routes/Card.routes.js';
+import paymentProvidersRoutes, { providersAdminRouter } from './routes/payments.providers.routes.js';
+import paystackRoutes, { paystackAdminRouter } from './routes/paystack.routes.js';
+import safaricomRoutes, { safaricomAdminRouter } from './routes/safaricom.routes.js';
+import { startSafaricomPayoutJob } from './jobs/safaricomPayout.job.js';
 import accountingRoutes from './routes/agent_accounting_route.js';
 import bookingsRouter from './routes/bookings.routes.js';
 import passportRoutes from './routes/passport.routes.js';
@@ -117,6 +121,10 @@ const CORS_EXEMPT_PATHS = [
   '/api/payments/card/ipn',
   '/api/payments/mpesa/callback',
   '/api/savings/mpesa/callback',
+  '/api/payments/paystack/webhook',
+  '/api/payments/safaricom/callback',
+  '/api/payments/safaricom/payout/result',
+  '/api/payments/safaricom/payout/timeout',
 ];
 
 app.use((req, res, next) => {
@@ -153,7 +161,14 @@ if (config.production.enableCompression) {
 app.use(securityMiddleware.requestLogger);
 
 // Body Parsers
-app.use(express.json({ limit: '200mb' }));
+app.use(express.json({
+  limit: '200mb',
+  // Paystack webhooks are authenticated by an HMAC of the exact raw bytes,
+  // so keep them, for that one path only. Every other request parses as before.
+  verify: (req, _res, buf) => {
+    if (req.originalUrl?.startsWith('/api/payments/paystack/webhook')) req.rawBody = buf;
+  },
+}));
 app.use(express.urlencoded({ extended: true, limit: '200mb' }));
 
 
@@ -229,6 +244,9 @@ app.use('/api/inquiries', inquiriesRoutes);
 app.use('/api/favourites', favouritesRoutes);
 app.use('/api/payments/mpesa', mpesaRoutes);
 app.use('/api/payments/card',  cardRoutes);
+app.use('/api/payments/providers', paymentProvidersRoutes);
+app.use('/api/payments/paystack', paystackRoutes);
+app.use('/api/payments/safaricom', safaricomRoutes);
 app.use('/api/bookings', bookingsRouter);
 app.use('/api/passport', passportRoutes);
 app.use('/api/onboarding', onboardingRoutes);
@@ -238,6 +256,9 @@ app.use('/api/agents', agentProfileRoutes);
 app.use('/api/profiles', profilesRoutes);
 // Mounted before the main superadmin router so its catch-alls never shadow it.
 app.use('/api/superadmin/savings', authenticateSuperadmin, savingsAdminRoutes);
+app.use('/api/superadmin/payments/paystack', authenticateSuperadmin, paystackAdminRouter);
+app.use('/api/superadmin/payments/safaricom', authenticateSuperadmin, safaricomAdminRouter);
+app.use('/api/superadmin/payments/providers', authenticateSuperadmin, providersAdminRouter);
 app.use('/api/superadmin', superadminRoutes);
 app.use('/api/savings', savingsRoutes);
 app.use('/api/resources', resourcesRoutes);
@@ -390,6 +411,7 @@ const server = app.listen(PORT, '0.0.0.0', async () => {
   startPackageActivationJob();
   startAgentPackageReminderJob();
   startSavingsReconcileJob();
+  startSafaricomPayoutJob();   // no-op unless SAFARICOM_AUTO_PAYOUTS_ENABLED=true
 
   logger.info('✅ Server is ready', {
     port: PORT,

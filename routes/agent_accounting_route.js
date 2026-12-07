@@ -7,6 +7,7 @@ import express from 'express';
 import { supabaseAdmin as supabase } from '../config/supabase.js';
 import { requireAuth } from '../middleware/auth.middleware.js';
 import { getUsdKesRate, kesToUsd } from '../services/currency.service.js';
+import { loadFinancials, providerFigures, providerApiFields } from '../services/payments/accountingOverlay.js';
 
 const router = express.Router();
 const DEFAULT_PROFIT_PERCENTAGE = Number(process.env.PLATFORM_PROFIT_PERCENTAGE ?? 10);
@@ -42,16 +43,21 @@ router.get('/summary', requireAuth, async (req, res) => {
     const needsFallback = (payments ?? []).some(p => !p.fx_rate_used);
     const fallbackRate = needsFallback ? await resolveFallbackRate() : null;
 
+    // Paystack / Safaricom rows use their frozen snapshot; legacy rows are untouched.
+    const finMap = await loadFinancials((payments ?? []).map(p => p.id));
+
     let pendingAmount = 0, disbursedAmount = 0, pendingCount = 0, disbursedCount = 0;
     let pendingAmountUsd = 0, disbursedAmountUsd = 0;
 
     for (const p of payments ?? []) {
+      const fin = finMap.get(p.id);
+      const pf = fin ? providerFigures(fin, p) : null;
       const amount = Number(p.amount_kes ?? 0);
       const pct = Number(p.package?.profit_percentage ?? DEFAULT_PROFIT_PERCENTAGE);
-      const agentShare = amount - (amount * pct) / 100;
+      const agentShare = pf ? (pf.agentShareKes ?? 0) : amount - (amount * pct) / 100;
 
       const rate = Number(p.fx_rate_used) || fallbackRate;
-      const agentShareUsd = rate ? kesToUsd(agentShare, rate) : null;
+      const agentShareUsd = pf ? pf.agentShareUsd : (rate ? kesToUsd(agentShare, rate) : null);
 
       if (p.disbursed) {
         disbursedAmount += agentShare;
@@ -118,12 +124,39 @@ router.get('/transactions', requireAuth, async (req, res) => {
       if (clients) clientMap = new Map(clients.map(c => [c.id, c]));
     }
 
+    const finMap = await loadFinancials((payments ?? []).map(p => p.id));
+
     const results = (payments ?? []).map(p => {
+      const client = clientMap.get(p.user_id);
+      const fin = finMap.get(p.id);
+      if (fin) {
+        // Paystack / Safaricom: frozen snapshot, full fee breakdown for the agency.
+        const pf = providerFigures(fin, p);
+        return {
+          id: p.id,
+          packageId: p.package?.id ?? null,
+          packageName: p.package?.name ?? '—',
+          clientName: client ? `${client.first_name} ${client.last_name}`.trim() : '—',
+          amount: pf.kes.gross,
+          amountUsd: pf.usd.gross,
+          platformFee: pf.kes.commission,
+          platformFeeUsd: pf.usd.commission,
+          agentShare: pf.agentShareKes,
+          agentShareUsd: pf.agentShareUsd,
+          fxRateUsed: Number(p.fx_rate_used) || null,
+          mpesaRef: p.mpesa_ref ?? null,
+          paidAt: p.paid_at,
+          disbursed: !!p.disbursed,
+          disbursedAt: p.disbursed_at ?? null,
+          ...providerApiFields(pf),
+          commissionRatePct: pf.commissionRatePct,
+        };
+      }
+
       const amount = Number(p.amount_kes ?? 0);
       const pct = Number(p.package?.profit_percentage ?? DEFAULT_PROFIT_PERCENTAGE);
       const platformFee = Math.round((amount * pct) / 100 * 100) / 100;
       const agentShare = Math.round((amount - platformFee) * 100) / 100;
-      const client = clientMap.get(p.user_id);
 
       const rate = Number(p.fx_rate_used) || fallbackRate;
       const amountUsd      = p.amount_usd != null ? Number(p.amount_usd) : (rate ? kesToUsd(amount, rate) : null);

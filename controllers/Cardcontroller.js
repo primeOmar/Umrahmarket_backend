@@ -78,6 +78,66 @@ export async function queryTransaction(orderTrackingId, token) {
   // shape: { payment_status_description, amount, currency, confirmation_code, ... }
 }
 
+// ── Exactly-once processing (verify ↔ IPN race) ─────────────────────────────
+// verify() (customer polling / "I've paid") and ipn() (Pesapal) can run at the
+// same time for the same order. The SUCCESS transition is a conditional UPDATE,
+// so exactly one caller wins it; only the winner creates the booking and sends
+// the booking message + receipt. Losers return/acknowledge the winner's result.
+// This does not depend on a unique index on bookings.payment_id, but if the
+// index exists, a unique violation is handled by reusing the existing booking.
+
+const BOOKING_SELECT_FULL =
+  'id, status, amount_paid, confirmed_at, travelers, traveler_count, package:package_id(id, name, price, image_urls, duration, created_by, agent_name)';
+
+/** Atomically mark a payment SUCCESS. Returns true only for the caller that made the transition. */
+async function claimSuccess(paymentId, fields, { fromPendingOnly = false } = {}) {
+  let q = supabaseAdmin.from('payments').update({ ...fields, status: 'SUCCESS' }).eq('id', paymentId);
+  q = fromPendingOnly ? q.eq('status', 'PENDING') : q.neq('status', 'SUCCESS');
+  const { data, error } = await q.select('id');
+  if (error) throw error;
+  return (data?.length ?? 0) > 0;
+}
+
+/** Mark a payment FAILED unless another path already confirmed it. Returns true if it was marked. */
+async function markFailedUnlessSucceeded(paymentId, resultDesc, { fromPendingOnly = false } = {}) {
+  let q = supabaseAdmin.from('payments').update({ status: 'FAILED', result_desc: resultDesc }).eq('id', paymentId);
+  q = fromPendingOnly ? q.eq('status', 'PENDING') : q.neq('status', 'SUCCESS');
+  const { data, error } = await q.select('id');
+  if (error) throw error;
+  return (data?.length ?? 0) > 0;
+}
+
+async function findBooking(paymentId, select) {
+  const { data } = await supabaseAdmin
+    .from('bookings')
+    .select(select)
+    .eq('payment_id', paymentId)
+    .order('created_at', { ascending: true })
+    .limit(1);
+  return data?.[0] ?? null;
+}
+
+/** The winner inserts the booking right after claiming SUCCESS; a loser may look first. */
+async function waitForBooking(paymentId, select, { attempts = 8, delayMs = 250 } = {}) {
+  for (let i = 0; i < attempts; i++) {
+    const booking = await findBooking(paymentId, select);
+    if (booking || i === attempts - 1) return booking;
+    await new Promise((r) => setTimeout(r, delayMs));
+  }
+  return null;
+}
+
+/** Insert the booking; on a unique violation (created concurrently) reuse the existing one. */
+async function insertBookingOnce(row, select) {
+  const { data, error } = await supabaseAdmin.from('bookings').insert(row).select(select).single();
+  if (!error) return { booking: data, created: true, error: null };
+  if (error.code === '23505') {
+    const existing = await findBooking(row.payment_id, select);
+    if (existing) return { booking: existing, created: false, error: null };
+  }
+  return { booking: null, created: false, error };
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // POST /api/payments/card/initiate
 // Body: { packageId, currency }
@@ -404,40 +464,34 @@ export const verify = async (req, res) => {
 
     // Double-submit protection
     if (payment.status === 'SUCCESS') {
-      let { data: booking, error: bookingErr } = await supabaseAdmin
-        .from('bookings')
-        .select('id, status, amount_paid, confirmed_at, travelers, traveler_count, package:package_id(id, name, price, image_urls, duration, created_by, agent_name)')
-        .eq('payment_id', payment.id)
-        .maybeSingle();
+      // The request that confirmed this payment may still be inserting its
+      // booking: give it a moment before treating the booking as missing.
+      let booking = await waitForBooking(payment.id, BOOKING_SELECT_FULL, { attempts: 4 });
 
       if (!booking) {
-        const { data: restoredBooking, error: restoreErr } = await supabaseAdmin
-          .from('bookings')
-          .insert({
-            user_id:        payment.user_id,
-            package_id:     payment.package_id,
-            payment_id:     payment.id,
-            payment_method: 'CARD',
-            amount_paid:    payment.currency === 'USD' ? payment.amount_usd : payment.amount_kes,
-            currency:       payment.currency || 'KES',
-            travelers:      payment.travelers ?? null,
-            traveler_count: payment.traveler_count ?? null,
-            status:         'confirmed',
-            confirmed_at:   new Date().toISOString(),
-          })
-          .select('id, status, amount_paid, confirmed_at, travelers, traveler_count, package:package_id(id, name, price, image_urls, duration, created_by, agent_name)')
-          .maybeSingle();
+        const { booking: restoredBooking, created, error: restoreErr } = await insertBookingOnce({
+          user_id:        payment.user_id,
+          package_id:     payment.package_id,
+          payment_id:     payment.id,
+          payment_method: 'CARD',
+          amount_paid:    payment.currency === 'USD' ? payment.amount_usd : payment.amount_kes,
+          currency:       payment.currency || 'KES',
+          travelers:      payment.travelers ?? null,
+          traveler_count: payment.traveler_count ?? null,
+          status:         'confirmed',
+          confirmed_at:   new Date().toISOString(),
+        }, BOOKING_SELECT_FULL);
 
         if (restoreErr) {
-          
+
         } else {
           booking = restoredBooking;
-          
+
 
           // ─────────────────────────────────────────────────────────────
           // SEND AUTOMATED MESSAGE TO CLIENT AND AGENT
           // ─────────────────────────────────────────────────────────────
-          if (booking?.id) {
+          if (created && booking?.id) {
             try {
               const pkgName = booking.package?.name || 'Your booked package';
               const agentId = booking.package?.created_by || null;
@@ -504,12 +558,20 @@ export const verify = async (req, res) => {
 
     // ── 3. Security checks ────────────────────────────────────────────────────
 
+    // If another request confirmed this payment while we were asking Pesapal,
+    // its result stands: return its booking instead of failing/duplicating.
+    const alreadyConfirmed = async () => res.json({
+      success: true,
+      status: 'SUCCESS',
+      alreadyProcessed: true,
+      booking: await waitForBooking(payment.id, BOOKING_SELECT_FULL),
+    });
+
     // 3a. Must be COMPLETED
     if (statusDesc !== 'COMPLETED') {
       if (['FAILED', 'INVALID', 'REVERSED'].includes(statusDesc)) {
-        await supabaseAdmin.from('payments')
-          .update({ status: 'FAILED', result_desc: `Pesapal: ${statusDesc}` })
-          .eq('id', payment.id);
+        const marked = await markFailedUnlessSucceeded(payment.id, `Pesapal: ${statusDesc}`);
+        if (!marked) return alreadyConfirmed();
         return res.status(400).json({ success: false, message: `Payment ${statusDesc.toLowerCase()}. Please try again.` });
       }
       // PENDING — tell FE to poll
@@ -519,8 +581,9 @@ export const verify = async (req, res) => {
     // 3b. Currency must match whatever we actually submitted the order in
     const expectedCurrency = payment.currency || 'KES';
     if (txStatus.currency && txStatus.currency !== expectedCurrency) {
-      
-      await supabaseAdmin.from('payments').update({ status: 'FAILED', result_desc: 'Currency mismatch' }).eq('id', payment.id);
+
+      const marked = await markFailedUnlessSucceeded(payment.id, 'Currency mismatch');
+      if (!marked) return alreadyConfirmed();
       return res.status(400).json({ success: false, message: 'Currency mismatch. Contact support.' });
     }
 
@@ -531,40 +594,37 @@ export const verify = async (req, res) => {
     const tolerance       = expectedCurrency === 'USD' ? 0.02 : 1;
     const paidAmount = Number(txStatus.amount);
     if (!isNaN(paidAmount) && Math.abs(paidAmount - expectedAmount) > tolerance) {
-      
-      await supabaseAdmin.from('payments').update({ status: 'FAILED', result_desc: 'Amount mismatch' }).eq('id', payment.id);
+
+      const marked = await markFailedUnlessSucceeded(payment.id, 'Amount mismatch');
+      if (!marked) return alreadyConfirmed();
       return res.status(400).json({ success: false, message: 'Amount mismatch. Contact support.' });
     }
 
     const confirmationCode = txStatus.confirmation_code || txStatus.payment_account || '';
 
-    // ── 4. Mark payment SUCCESS ───────────────────────────────────────────────
-    await supabaseAdmin.from('payments')
-      .update({
-        status:      'SUCCESS',
-        result_desc: `Pesapal: ${statusDesc}`,
-        result_code: confirmationCode,
-        paid_at:     new Date().toISOString(),
-      })
-      .eq('id', payment.id);
+    // ── 4. Mark payment SUCCESS — exactly once ────────────────────────────────
+    // FAILED → SUCCESS is still allowed (Pesapal is the source of truth, see
+    // the note above); only an already-SUCCESS row is left alone.
+    const won = await claimSuccess(payment.id, {
+      result_desc: `Pesapal: ${statusDesc}`,
+      result_code: confirmationCode,
+      paid_at:     new Date().toISOString(),
+    });
+    if (!won) return alreadyConfirmed();
 
     // ── 5. Create booking ─────────────────────────────────────────────────────
-    const { data: booking, error: bookErr } = await supabaseAdmin
-      .from('bookings')
-      .insert({
-        user_id:        payment.user_id,
-        package_id:     payment.package_id,
-        payment_id:     payment.id,
-        payment_method: 'CARD',
-        amount_paid:    isNaN(paidAmount) ? expectedAmount : paidAmount,
-        currency:       expectedCurrency,
-        travelers:      payment.travelers ?? null,
-        traveler_count: payment.traveler_count ?? null,
-        status:         'confirmed',
-        confirmed_at:   new Date().toISOString(),
-      })
-      .select('id, status, amount_paid, confirmed_at, travelers, traveler_count, package:package_id(id, name, price, image_urls, duration, created_by, agent_name)')
-      .single();
+    const { booking, error: bookErr } = await insertBookingOnce({
+      user_id:        payment.user_id,
+      package_id:     payment.package_id,
+      payment_id:     payment.id,
+      payment_method: 'CARD',
+      amount_paid:    isNaN(paidAmount) ? expectedAmount : paidAmount,
+      currency:       expectedCurrency,
+      travelers:      payment.travelers ?? null,
+      traveler_count: payment.traveler_count ?? null,
+      status:         'confirmed',
+      confirmed_at:   new Date().toISOString(),
+    }, BOOKING_SELECT_FULL);
 
     if (bookErr) {
       
@@ -670,13 +730,13 @@ export const ipn = async (req, res) => {
 
     const statusDesc = (txStatus?.payment_status_description || '').toUpperCase();
 
+    const ack = () => res.status(200).json({ orderNotificationType: 'IPNCHANGE', orderTrackingId, orderMerchantReference, status: '200' });
+
     if (statusDesc !== 'COMPLETED') {
       if (['FAILED', 'INVALID', 'REVERSED'].includes(statusDesc)) {
-        await supabaseAdmin.from('payments')
-          .update({ status: 'FAILED', result_desc: `IPN: ${statusDesc}` })
-          .eq('id', payment.id);
+        await markFailedUnlessSucceeded(payment.id, `IPN: ${statusDesc}`, { fromPendingOnly: true });
       }
-      return res.status(200).json({ orderNotificationType: 'IPNCHANGE', orderTrackingId, orderMerchantReference, status: '200' });
+      return ack();
     }
 
     const ipnCurrency = payment.currency || 'KES';
@@ -684,31 +744,31 @@ export const ipn = async (req, res) => {
     const ipnTolerance      = ipnCurrency === 'USD' ? 0.02 : 1;
     const paidAmount = Number(txStatus.amount);
     if (!isNaN(paidAmount) && Math.abs(paidAmount - ipnExpectedAmount) > ipnTolerance) {
-      
-      await supabaseAdmin.from('payments').update({ status: 'FAILED', result_desc: 'IPN amount mismatch' }).eq('id', payment.id);
-      return res.status(200).json({ orderNotificationType: 'IPNCHANGE', orderTrackingId, orderMerchantReference, status: '200' });
+
+      await markFailedUnlessSucceeded(payment.id, 'IPN amount mismatch', { fromPendingOnly: true });
+      return ack();
     }
 
-    await supabaseAdmin.from('payments')
-      .update({ status: 'SUCCESS', result_desc: 'IPN: COMPLETED', paid_at: new Date().toISOString() })
-      .eq('id', payment.id);
+    // Exactly once: if verify() (or another IPN) already confirmed this
+    // payment while we were querying Pesapal, it owns the booking + notifications.
+    const won = await claimSuccess(payment.id, {
+      result_desc: 'IPN: COMPLETED',
+      paid_at:     new Date().toISOString(),
+    }, { fromPendingOnly: true });
+    if (!won) return ack();
 
-    const { data: booking, error: bookErr } = await supabaseAdmin
-      .from('bookings')
-      .insert({
-        user_id:        payment.user_id,
-        package_id:     payment.package_id,
-        payment_id:     payment.id,
-        payment_method: 'CARD',
-        amount_paid:    isNaN(paidAmount) ? ipnExpectedAmount : paidAmount,
-        currency:       ipnCurrency,
-        travelers:      payment.travelers ?? null,
-        traveler_count: payment.traveler_count ?? null,
-        status:         'confirmed',
-        confirmed_at:   new Date().toISOString(),
-      })
-      .select('id, package:package_id(id, name, created_by, agent_name)')
-      .single();
+    const { booking, error: bookErr } = await insertBookingOnce({
+      user_id:        payment.user_id,
+      package_id:     payment.package_id,
+      payment_id:     payment.id,
+      payment_method: 'CARD',
+      amount_paid:    isNaN(paidAmount) ? ipnExpectedAmount : paidAmount,
+      currency:       ipnCurrency,
+      travelers:      payment.travelers ?? null,
+      traveler_count: payment.traveler_count ?? null,
+      status:         'confirmed',
+      confirmed_at:   new Date().toISOString(),
+    }, 'id, package:package_id(id, name, created_by, agent_name)');
 
     if (bookErr) {
       

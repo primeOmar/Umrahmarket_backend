@@ -7,6 +7,9 @@ import PDFDocument from 'pdfkit';
 import jwt from 'jsonwebtoken';
 import { supabaseAdmin as supabase } from '../config/supabase.js';
 import { hashToken, AUDIT_ACTIONS } from '../utils/securityUtils.js';
+import {
+  loadFinancials, financialsFor, providerFigures, providerApiFields, manualDisburseRefusal, receiptLines,
+} from '../services/payments/accountingOverlay.js';
 
 const router = express.Router();
 const DEFAULT_PROFIT_PERCENTAGE = Number(process.env.PLATFORM_PROFIT_PERCENTAGE ?? 10);
@@ -87,18 +90,23 @@ router.get('/summary', authenticateSuperadmin, async (req, res) => {
   try {
     const { data: payments, error } = await supabase
       .from('payments')
-      .select(`id, amount_kes, status, paid_at, disbursed, package:packages(price, profit_percentage)`)
+      .select(`id, amount_kes, fx_rate_used, status, paid_at, disbursed, package:packages(price, profit_percentage)`)
       .eq('status', 'SUCCESS')
       .order('paid_at', { ascending: false });
 
     if (error) throw error;
 
+    // Paystack / Safaricom rows use their frozen snapshot; legacy rows are untouched.
+    const finMap = await loadFinancials((payments ?? []).map(p => p.id));
+
     let totalRevenue = 0, totalProfit = 0, pendingAmt = 0, disbursedAmt = 0, pendingCount = 0, disbursedCount = 0;
     for (const p of payments ?? []) {
-      const amount = Number(p.amount_kes ?? 0);
+      const fin = finMap.get(p.id);
+      const pf = fin ? providerFigures(fin, p) : null;
+      const amount = pf ? pf.kes.gross : Number(p.amount_kes ?? 0);
       const pct = Number(p.package?.profit_percentage ?? DEFAULT_PROFIT_PERCENTAGE);
-      const profit = (amount * pct) / 100;
-      const agentShare = amount - profit;
+      const profit = pf ? pf.kes.commission : (amount * pct) / 100;
+      const agentShare = pf ? (pf.agentShareKes ?? 0) : amount - profit;
       totalRevenue += amount;
       totalProfit += profit;
       if (p.disbursed) {
@@ -141,7 +149,7 @@ router.get('/transactions', authenticateSuperadmin, async (req, res) => {
     let query = supabase
       .from('payments')
       .select(`
-        id, user_id, package_id, amount_kes, status, phone, mpesa_ref,
+        id, user_id, package_id, amount_kes, fx_rate_used, status, phone, mpesa_ref,
         paid_at, created_at, updated_at, disbursed, disbursed_at, disbursed_by, receipt_generated,
         package:packages(id, name, price, profit_percentage, created_by,
           agent:profiles!packages_created_by_fkey(id, first_name, last_name, email, agent_number))
@@ -171,15 +179,20 @@ router.get('/transactions', authenticateSuperadmin, async (req, res) => {
       }
     }
 
+    const finMap = await loadFinancials((payments ?? []).map(p => p.id));
+
     const results = (payments ?? []).map(p => {
-      const amount = Number(p.amount_kes ?? 0);
-      const pct = Number(p.package?.profit_percentage ?? DEFAULT_PROFIT_PERCENTAGE);
-      const profit = Math.round((amount * pct) / 100 * 100) / 100;
-      const agentShare = Math.round((amount - profit) * 100) / 100;
+      const fin = finMap.get(p.id);
+      const pf = fin ? providerFigures(fin, p) : null;
+      const amount = pf ? pf.kes.gross : Number(p.amount_kes ?? 0);
+      const pct = pf ? pf.commissionRatePct : Number(p.package?.profit_percentage ?? DEFAULT_PROFIT_PERCENTAGE);
+      const profit = pf ? pf.kes.commission : Math.round((amount * pct) / 100 * 100) / 100;
+      const agentShare = pf ? pf.agentShareKes : Math.round((amount - profit) * 100) / 100;
       const client = clientMap.get(p.user_id);
       const agentProfile = p.package?.agent;
 
       return {
+        ...(pf ? providerApiFields(pf) : {}),
         id: p.id,
         packageId: p.package_id,
         packageName: p.package?.name ?? '—',
@@ -238,6 +251,8 @@ router.post('/transactions/:id/disburse', authenticateSuperadmin, async (req, re
 
     if (fetchErr || !payment) return res.status(404).json({ success: false, message: 'Transaction not found' });
     if (payment.status !== 'SUCCESS') return res.status(422).json({ success: false, message: 'Payment is not successful – cannot disburse' });
+    const fin = await financialsFor(id);
+    if (fin) return res.status(409).json({ success: false, code: 'PROVIDER_SETTLED', message: manualDisburseRefusal(fin) });
     if (payment.disbursed) return res.status(409).json({ success: false, message: 'Funds already disbursed for this transaction' });
 
     const { error: updateErr } = await supabase
@@ -271,7 +286,7 @@ router.get('/transactions/:id/receipt', authenticateSuperadmin, async (req, res)
     const { data: payment, error: fetchErr } = await supabase
       .from('payments')
       .select(`
-        id, user_id, amount_kes, status, paid_at, disbursed, disbursed_at, mpesa_ref,
+        id, user_id, amount_kes, fx_rate_used, status, paid_at, disbursed, disbursed_at, mpesa_ref,
         package:packages(id, name, type, profit_percentage,
           agent:profiles!packages_created_by_fkey(first_name, last_name, email, agent_number))
       `)
@@ -347,7 +362,13 @@ router.get('/transactions/:id/receipt', authenticateSuperadmin, async (req, res)
     const tableTop = Math.max(y1, y2) + 20;
     doc.rect(col1, tableTop, doc.page.width - 120, 22).fill('#F8FAFC');
     doc.fontSize(8).font('Helvetica-Bold').fill('#475569').text('FINANCIAL BREAKDOWN', col1 + 8, tableTop + 7);
-    const rows = [
+    const fin = await financialsFor(id);
+    const rows = fin
+      ? receiptLines(providerFigures(fin, payment)).map(l => ({
+          label: l.label, bold: !!l.bold,
+          value: `KES ${Number(l.value ?? 0).toLocaleString('en-KE', { minimumFractionDigits: 2 })}`,
+        }))
+      : [
       { label: 'Package Revenue (Client Paid)', value: `KES ${amount.toLocaleString('en-KE', { minimumFractionDigits: 2 })}`, bold: false },
       { label: `Platform Fee (${pct}%)`, value: `KES ${profit.toLocaleString('en-KE', { minimumFractionDigits: 2 })}`, bold: false },
       { label: 'Agent Disbursement', value: `KES ${agentShare.toLocaleString('en-KE', { minimumFractionDigits: 2 })}`, bold: true },
@@ -393,7 +414,7 @@ router.post('/transactions/:id/email', authenticateSuperadmin, async (req, res) 
     const { data: payment, error: fetchErr } = await supabase
       .from('payments')
       .select(`
-        id, user_id, amount_kes, status, paid_at, disbursed, mpesa_ref,
+        id, user_id, amount_kes, fx_rate_used, status, paid_at, disbursed, mpesa_ref,
         package:packages(name, profit_percentage,
           agent:profiles!packages_created_by_fkey(first_name, last_name, email))
       `)
@@ -417,6 +438,7 @@ router.post('/transactions/:id/email', authenticateSuperadmin, async (req, res) 
     if (!recipient || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient))
       return res.status(422).json({ success: false, message: 'No valid recipient email provided' });
 
+    const fin = await financialsFor(id);
     const pdfBuffer = await new Promise((resolve, reject) => {
       const doc = new PDFDocument({ size: 'A4', margin: 60 });
       const chunks = [];
@@ -439,11 +461,22 @@ router.post('/transactions/:id/email', authenticateSuperadmin, async (req, res) 
       doc.text(`Agent:        ${agentName}`, 60, 180);
       doc.text(`Payment Date: ${payment.paid_at ? new Date(payment.paid_at).toLocaleDateString('en-KE') : '—'}`, 60, 200);
       doc.moveTo(60, 230).lineTo(535, 230).stroke('#E2E8F0');
+      let footY = 320;
+      if (fin) {
+        let ly = 245;
+        for (const l of receiptLines(providerFigures(fin, payment))) {
+          doc.font(l.bold ? 'Helvetica-Bold' : 'Helvetica')
+            .text(`${l.label}: KES ${Number(l.value ?? 0).toLocaleString('en-KE', { minimumFractionDigits: 2 })}`, 60, ly);
+          ly += 20;
+        }
+        footY = ly + 15;
+      } else {
       doc.text(`Revenue (Client Paid): KES ${amount.toLocaleString('en-KE', { minimumFractionDigits: 2 })}`, 60, 245);
       doc.text(`Platform Fee (${pct}%):  KES ${profit.toLocaleString('en-KE', { minimumFractionDigits: 2 })}`, 60, 265);
       doc.font('Helvetica-Bold').text(`Agent Disbursement:    KES ${agentShare.toLocaleString('en-KE', { minimumFractionDigits: 2 })}`, 60, 285);
+      }
       doc.font('Helvetica').moveDown(2);
-      doc.fontSize(9).fill('#64748B').text(payment.disbursed ? '✓ Funds have been disbursed to this agent.' : '⏳ Disbursement is still pending.', 60, 320);
+      doc.fontSize(9).fill('#64748B').text(payment.disbursed ? '✓ Funds have been disbursed to this agent.' : '⏳ Disbursement is still pending.', 60, footY);
       doc.end();
     });
 
@@ -477,7 +510,7 @@ router.get('/export', authenticateSuperadmin, async (req, res) => {
     const { data: payments, error } = await supabase
       .from('payments')
       .select(`
-        id, user_id, amount_kes, status, paid_at, disbursed, disbursed_at, mpesa_ref,
+        id, user_id, amount_kes, fx_rate_used, status, paid_at, disbursed, disbursed_at, mpesa_ref,
         package:packages(name, profit_percentage,
           agent:profiles!packages_created_by_fkey(first_name, last_name, email, agent_number))
       `)
@@ -503,12 +536,17 @@ router.get('/export', authenticateSuperadmin, async (req, res) => {
       const s = String(v);
       return s.includes(',') || s.includes('"') || s.includes('\n') ? `"${s.replace(/"/g, '""')}"` : s;
     };
-    const columns = ['transaction_id', 'package_name', 'client_name', 'client_email', 'agent_name', 'agent_email', 'agent_number', 'revenue_kes', 'profit_pct', 'profit_kes', 'agent_share_kes', 'mpesa_ref', 'paid_at', 'disbursed', 'disbursed_at'];
+    // New columns are appended at the end (empty for legacy rows) so existing spreadsheets keep working.
+    const columns = ['transaction_id', 'package_name', 'client_name', 'client_email', 'agent_name', 'agent_email', 'agent_number', 'revenue_kes', 'profit_pct', 'profit_kes', 'agent_share_kes', 'mpesa_ref', 'paid_at', 'disbursed', 'disbursed_at',
+      'provider', 'payment_currency', 'processing_fee_kes', 'collection_fee_kes', 'disbursement_fee_kes', 'total_deductions_kes', 'settlement_status', 'settlement_reference'];
+    const finMap = await loadFinancials((payments ?? []).map(p => p.id));
     const rows = (payments ?? []).map(p => {
-      const amount = Number(p.amount_kes ?? 0);
-      const pct = Number(p.package?.profit_percentage ?? DEFAULT_PROFIT_PERCENTAGE);
-      const profit = Math.round((amount * pct) / 100 * 100) / 100;
-      const agentShare = amount - profit;
+      const fin = finMap.get(p.id);
+      const pf = fin ? providerFigures(fin, p) : null;
+      const amount = pf ? pf.kes.gross : Number(p.amount_kes ?? 0);
+      const pct = pf ? pf.commissionRatePct : Number(p.package?.profit_percentage ?? DEFAULT_PROFIT_PERCENTAGE);
+      const profit = pf ? pf.kes.commission : Math.round((amount * pct) / 100 * 100) / 100;
+      const agentShare = pf ? pf.agentShareKes : amount - profit;
       const client = clientMap.get(p.user_id);
       const agent = p.package?.agent;
       return {
@@ -527,6 +565,14 @@ router.get('/export', authenticateSuperadmin, async (req, res) => {
         paid_at: p.paid_at ? new Date(p.paid_at).toISOString() : '',
         disbursed: p.disbursed ? 'YES' : 'NO',
         disbursed_at: p.disbursed_at ? new Date(p.disbursed_at).toISOString() : '',
+        provider: pf?.provider ?? '',
+        payment_currency: pf?.currency ?? '',
+        processing_fee_kes: pf ? pf.kes.processingFee : '',
+        collection_fee_kes: pf ? pf.kes.collectionFee : '',
+        disbursement_fee_kes: pf ? pf.kes.disbursementFee : '',
+        total_deductions_kes: pf ? pf.kes.totalDeductions : '',
+        settlement_status: pf?.settlementStatus ?? '',
+        settlement_reference: pf?.settlementReference ?? '',
       };
     });
     const header = columns.join(',');
