@@ -259,3 +259,40 @@ test('admin: create then update an agency subaccount, audited', async () => {
 
   assert.equal((await call(ps.adminUpsertSubaccount, { body: { agentId: AGENT_ID } })).statusCode, 400);
 });
+
+test('admin: link a subaccount created in the Paystack dashboard', async () => {
+  resetAll();
+  db.table('profiles').push({ id: AGENT_ID });
+  paystack.subaccounts = {
+    ACCT_dash1: { subaccount_code: 'ACCT_dash1', active: true, currency: 'KES' },
+    ACCT_usd1: { subaccount_code: 'ACCT_usd1', active: true, currency: 'USD' },
+    ACCT_off1: { subaccount_code: 'ACCT_off1', active: false, currency: 'KES' },
+  };
+  const link = (subaccountCode, currency = 'KES') =>
+    call(ps.adminUpsertSubaccount, { body: { agentId: AGENT_ID, currency, subaccountCode }, superadmin: { id: 7 } });
+
+  // validation and refusals: nothing saved, nothing created at Paystack
+  assert.equal((await link('not-a-code')).statusCode, 400);
+  assert.equal((await link('ACCT_usd1')).statusCode, 409, 'currency mismatch');
+  assert.equal((await link('ACCT_off1')).statusCode, 409, 'inactive');
+  assert.equal((await link('ACCT_missing')).statusCode, 502, 'unknown at Paystack');
+  assert.equal(db.table('agency_payout_accounts').length, 0);
+  assert.ok(!paystack.calls.some((c) => c.method === 'POST' || c.method === 'PUT'));
+
+  const res = await link('ACCT_dash1');
+  assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+  const [acct] = db.table('agency_payout_accounts');
+  assert.equal(acct.paystack_subaccount_code, 'ACCT_dash1');
+  assert.equal(acct.settlement_currency, 'KES');
+  assert.ok(acct.verified_at);
+  assert.ok(db.table('superadmin_audit_logs').some((a) => a.action === 'PAYSTACK_SUBACCOUNT_LINKED'));
+
+  // the linked account is what checkout then uses
+  db.table('payment_providers').push({ code: 'paystack', display_name: 'Paystack', enabled: true, checkout_priority: 3 });
+  registry.invalidateProviderCache();
+  seedPackage();
+  seedPassports(1);
+  const initRes = await init();
+  assert.equal(initRes.statusCode, 200, JSON.stringify(initRes.body));
+  assert.equal(paystack.calls.find((c) => c.url.endsWith('/transaction/initialize')).body.subaccount, 'ACCT_dash1');
+});

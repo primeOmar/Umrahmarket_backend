@@ -53,6 +53,9 @@ export const createSubaccount = (payload) => request('post', '/subaccount', payl
 /** PUT /subaccount/:code */
 export const updateSubaccount = (code, payload) => request('put', `/subaccount/${encodeURIComponent(code)}`, payload);
 
+/** GET /subaccount/:code: used to link a subaccount created in the Paystack dashboard. */
+export const fetchSubaccount = (code) => request('get', `/subaccount/${encodeURIComponent(code)}`);
+
 /** GET /bank?currency=KES: settlement banks (for the admin subaccount form). */
 export const listBanks = (currency = 'KES') => request('get', `/bank?currency=${encodeURIComponent(currency)}`);
 

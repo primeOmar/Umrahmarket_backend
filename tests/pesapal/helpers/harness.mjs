@@ -80,6 +80,7 @@ export const paystack = {
   reset() {
     this.calls.length = 0;
     this.transactions = {};
+    this.subaccounts = {};
     this.initResponse = null;
     this.verifyError = null;
   },
@@ -124,6 +125,11 @@ async function paystackApi(method, url, body) {
   if (method === 'POST' && path === '/subaccount') return ok({ subaccount_code: 'ACCT_test_new', ...body });
   const s = path.match(/^\/subaccount\/(.+)$/);
   if (method === 'PUT' && s) return ok({ subaccount_code: decodeURIComponent(s[1]), ...body });
+  if (method === 'GET' && s) {
+    const sub = paystack.subaccounts?.[decodeURIComponent(s[1])];
+    if (!sub) { const e = new Error('Request failed with status code 404'); e.response = { status: 404, data: { status: false, message: 'Subaccount not found' } }; throw e; }
+    return ok(sub);
+  }
   if (method === 'GET' && path.startsWith('/bank')) return ok([{ name: 'Test Bank Kenya', code: '68', currency: 'KES', type: 'kepss' }]);
   throw new Error(`unexpected Paystack ${method} ${path}`);
 }

@@ -19,7 +19,7 @@ import { checkoutOptions } from '../services/payments/providers.registry.js';
 import { paystackSplitParams, paystackFinancials, toFinancialsRow } from '../services/payments/financials.js';
 import {
   initializeTransaction, verifyTransaction, isValidWebhookSignature,
-  createSubaccount, updateSubaccount, listBanks,
+  createSubaccount, updateSubaccount, fetchSubaccount, listBanks,
 } from '../services/payments/paystack.client.js';
 import {
   BOOKING_SELECT_FULL, claimSuccess, markFailedUnlessSucceeded, waitForBooking, insertBookingOnce,
@@ -375,8 +375,14 @@ export const adminListSubaccounts = async (_req, res) => {
 export const adminUpsertSubaccount = async (req, res) => {
   const { agentId, businessName, settlementBank, accountNumber, contactEmail } = req.body || {};
   const currency = String(req.body?.currency || 'KES').toUpperCase();
-  if (!agentId || !businessName || !settlementBank || !accountNumber) {
-    return res.status(400).json({ success: false, message: 'agentId, businessName, settlementBank and accountNumber are required' });
+  // Link mode: a subaccount already created in the Paystack dashboard (e.g. in
+  // Test mode, where Paystack may refuse API-created Kenyan bank accounts).
+  const linkCode = String(req.body?.subaccountCode || '').trim();
+  if (linkCode && !/^ACCT_[A-Za-z0-9]+$/.test(linkCode)) {
+    return res.status(400).json({ success: false, message: 'Subaccount code must look like ACCT_xxxxxxxx' });
+  }
+  if (!agentId || (!linkCode && (!businessName || !settlementBank || !accountNumber))) {
+    return res.status(400).json({ success: false, message: linkCode ? 'agentId is required' : 'agentId, businessName, settlementBank and accountNumber are required (or link an existing subaccount code)' });
   }
   if (!['KES', 'USD'].includes(currency)) return res.status(400).json({ success: false, message: 'currency must be KES or USD' });
 
@@ -390,19 +396,30 @@ export const adminUpsertSubaccount = async (req, res) => {
       .eq('agent_id', agentId).eq('provider', 'paystack').eq('settlement_currency', currency)
       .maybeSingle();
 
-    const payload = {
-      business_name: businessName,
-      settlement_bank: settlementBank,
-      account_number: accountNumber,
-      // Per-transaction transaction_charge (3.5%) overrides this; it is a safety net.
-      percentage_charge: 3.5,
-      ...(contactEmail ? { primary_contact_email: contactEmail } : {}),
-    };
-    const sub = existing?.paystack_subaccount_code
-      ? await updateSubaccount(existing.paystack_subaccount_code, payload)
-      : await createSubaccount(payload);
-    const code = sub?.subaccount_code || existing?.paystack_subaccount_code;
-    if (!code) throw new Error('Paystack did not return a subaccount code');
+    let code;
+    if (linkCode) {
+      const sub = await fetchSubaccount(linkCode);
+      if (!sub?.subaccount_code) throw new Error('Paystack did not find that subaccount');
+      if (sub.active === false) return res.status(409).json({ success: false, message: 'That Paystack subaccount is inactive' });
+      if (sub.currency && String(sub.currency).toUpperCase() !== currency) {
+        return res.status(409).json({ success: false, message: `That subaccount settles in ${sub.currency}, not ${currency}` });
+      }
+      code = sub.subaccount_code;
+    } else {
+      const payload = {
+        business_name: businessName,
+        settlement_bank: settlementBank,
+        account_number: accountNumber,
+        // Per-transaction transaction_charge (3.5%) overrides this; it is a safety net.
+        percentage_charge: 3.5,
+        ...(contactEmail ? { primary_contact_email: contactEmail } : {}),
+      };
+      const sub = existing?.paystack_subaccount_code
+        ? await updateSubaccount(existing.paystack_subaccount_code, payload)
+        : await createSubaccount(payload);
+      code = sub?.subaccount_code || existing?.paystack_subaccount_code;
+      if (!code) throw new Error('Paystack did not return a subaccount code');
+    }
 
     const now = new Date().toISOString();
     const row = {
@@ -414,9 +431,10 @@ export const adminUpsertSubaccount = async (req, res) => {
       : await supabaseAdmin.from('agency_payout_accounts').insert(row);
     if (error) throw error;
 
-    await audit(req, existing ? 'PAYSTACK_SUBACCOUNT_UPDATED' : 'PAYSTACK_SUBACCOUNT_CREATED', agentId, `${code} (${currency})`);
+    await audit(req, linkCode ? 'PAYSTACK_SUBACCOUNT_LINKED' : existing ? 'PAYSTACK_SUBACCOUNT_UPDATED' : 'PAYSTACK_SUBACCOUNT_CREATED', agentId, `${code} (${currency})`);
     return res.json({ success: true, data: { agentId, currency, subaccountCode: code } });
   } catch (err) {
+    console.error('[paystack] subaccount save failed:', err.message, err.details ? JSON.stringify(err.details) : '');
     await audit(req, 'PAYSTACK_SUBACCOUNT_UPSERT', agentId, '', 'failed', err.message);
     return res.status(err.status || 500).json({ success: false, message: err.message || 'Failed to save subaccount' });
   }
