@@ -15,13 +15,21 @@ export class PaystackError extends Error {
   }
 }
 
+// Tolerates the usual copy-paste slips in a hosting dashboard: surrounding
+// spaces or quotes, and a pasted "Bearer " prefix.
+const normalizedKey = () => String(process.env.PAYSTACK_SECRET_KEY || '')
+  .trim().replace(/^['"]|['"]$/g, '').replace(/^Bearer\s+/i, '').trim();
+
 function secretKey() {
-  const key = process.env.PAYSTACK_SECRET_KEY;
+  const key = normalizedKey();
   if (!key) throw new PaystackError('PAYSTACK_SECRET_KEY not set', { status: 500 });
+  if (key.startsWith('pk_')) {
+    throw new PaystackError('PAYSTACK_SECRET_KEY holds the PUBLIC key (pk_...). Use the SECRET key (sk_test_... or sk_live_...).', { status: 500 });
+  }
   return key;
 }
 
-export const isTestMode = () => String(process.env.PAYSTACK_SECRET_KEY || '').startsWith('sk_test_');
+export const isTestMode = () => normalizedKey().startsWith('sk_test_');
 
 async function request(method, path, data) {
   try {
@@ -64,8 +72,9 @@ export const listBanks = (currency = 'KES') => request('get', `/bank?currency=${
  * must equal the x-paystack-signature header. Constant-time comparison.
  */
 export function isValidWebhookSignature(rawBody, signature) {
-  if (!rawBody || !signature || !process.env.PAYSTACK_SECRET_KEY) return false;
-  const expected = crypto.createHmac('sha512', process.env.PAYSTACK_SECRET_KEY).update(rawBody).digest('hex');
+  const key = normalizedKey();
+  if (!rawBody || !signature || !key) return false;
+  const expected = crypto.createHmac('sha512', key).update(rawBody).digest('hex');
   const a = Buffer.from(expected, 'utf8');
   const b = Buffer.from(String(signature), 'utf8');
   return a.length === b.length && crypto.timingSafeEqual(a, b);

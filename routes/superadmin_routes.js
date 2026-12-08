@@ -361,8 +361,8 @@ router.post('/register', async (req, res) => {
     if (!username || username.trim().length < 3) {
       return res.status(422).json({ success: false, message: 'Username must be at least 3 characters' });
     }
-    if (!password || password.length < 8) {
-      return res.status(422).json({ success: false, message: 'Password must be at least 8 characters' });
+    if (!password || password.length < 12) {
+      return res.status(422).json({ success: false, message: 'Password must be at least 12 characters' });
     }
     if (password !== confirmPassword) {
       return res.status(422).json({ success: false, message: 'Passwords do not match' });
@@ -678,10 +678,10 @@ router.post('/reset-password', async (req, res) => {
     }
     // Same strength rule as /register — the reset must not allow a weaker password.
     if (!password || typeof password !== 'string' || password.length > 128 ||
-        !/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&]).{8,}$/.test(password)) {
+        !/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&]).{12,}$/.test(password)) {
       return res.status(422).json({
         success: false,
-        message: 'Password must be at least 8 characters with uppercase, lowercase, number and special character (@$!%*?&)',
+        message: 'Password must be at least 12 characters with uppercase, lowercase, number and special character (@$!%*?&)',
       });
     }
 
