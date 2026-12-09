@@ -4,10 +4,34 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { requireAuth } from '../middleware/auth.middleware.js';
 import { parseDocumentData, uploadDocumentsToR2 } from '../middleware/uploads/Uploadtocloudflare.js';
 import { supabaseAdmin } from '../config/supabase.js';
+import rateLimit from 'express-rate-limit';
 
 const router = express.Router();
 
 const DOCUMENT_KEYS = ['incorporation', 'tourism', 'krapin', 'director_id', 'office_photo'];
+
+// Columns per document type. Re-uploading a document resets its review:
+// status back to pending, old reviewer notes and review time cleared.
+const DOC_COLS = {
+  incorporation: { doc: 'incorporation_doc', status: 'incorporation_status', notes: 'incorporation_notes', reviewedAt: 'incorporation_reviewed_at' },
+  tourism:       { doc: 'tourism_doc',       status: 'tourism_status',       notes: 'tourism_notes',       reviewedAt: 'tourism_reviewed_at' },
+  krapin:        { doc: 'krapin_doc',        status: 'krapin_status',        notes: 'krapin_notes',        reviewedAt: 'krapin_reviewed_at' },
+  director_id:   { doc: 'director_id_doc',   status: 'director_id_status',   notes: 'director_id_notes',   reviewedAt: 'director_id_reviewed_at' },
+  office_photo:  { doc: 'office_photo',      status: 'office_photo_status',  notes: 'office_photo_notes',  reviewedAt: 'office_photo_reviewed_at' },
+};
+// Must match REQUIRED_DOC_KEYS in superadmin_routes.js.
+const REQUIRED_STATUS_COLS = ['incorporation', 'tourism', 'krapin', 'director_id'].map(k => DOC_COLS[k].status);
+
+// Agents may submit as often as they need, but not hammer storage:
+// 20 submissions per hour per agent.
+const submitLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => `${req.userId || req.user?.id || req.ip}`,
+  message: { success: false, error: 'Too many document submissions. Please wait a little and try again.' },
+});
 
 // ─── R2 client (read operations — presigned URLs) ─────────────────────────────
 const R2 = new S3Client({
@@ -177,7 +201,10 @@ router.get('/', requireAuth, async (req, res) => {
   }
 });
 
-router.get('/debug/status', async (req, res) => {
+// Diagnostic only. It writes a test row, so it is off unless ENABLE_DEBUG_ROUTES=true.
+router.get('/debug/status', (req, res, next) => (
+  process.env.ENABLE_DEBUG_ROUTES !== 'true' ? res.status(404).json({ success: false, error: 'Not found' }) : next()
+), requireAuth, async (req, res) => {
   try {
     
 
@@ -247,105 +274,102 @@ router.get('/debug/status', async (req, res) => {
 });
 
 // ─── POST /api/documents ──────────────────────────────────────────────────────
-// Accepts: incorporation | tourism | krapin  (multipart/form-data)
-// Middleware chain: requireAuth → parseDocumentData → uploadDocumentsToR2 → handler
+// Accepts any of: incorporation | tourism | krapin | director_id | office_photo
+// (multipart/form-data), several at once. Agents can submit again and again:
+// each submission only replaces the documents it includes, and those go back
+// to 'pending' for superadmin review. Documents not included are kept as-is.
+// Old files stay in storage (not deleted) so earlier submissions remain auditable.
+// Middleware chain: requireAuth → submitLimiter → parseDocumentData → uploadDocumentsToR2 → handler
 router.post('/',
   requireAuth,
+  submitLimiter,
   parseDocumentData,
   uploadDocumentsToR2,
   async (req, res) => {
     const uploaded = req.documentUrls ?? {};
+    const userId = req.userId;
 
-    if (Object.keys(uploaded).length === 0) {
+    const now = new Date().toISOString();
+    const changes = {};
+    const resubmitted = [];
+    for (const [key, cols] of Object.entries(DOC_COLS)) {
+      const val = uploaded[key];
+      if (!val || (Array.isArray(val) && val.length === 0)) continue;
+      changes[cols.doc]        = key === 'office_photo' ? (Array.isArray(val) ? val : [val]) : val;
+      changes[cols.status]     = 'pending';
+      changes[cols.notes]      = null;
+      changes[cols.reviewedAt] = null;
+      resubmitted.push(key);
+    }
+
+    if (!userId || resubmitted.length === 0) {
       return res.status(400).json({ success: false, error: 'No files provided.' });
     }
 
+    const SELECT = 'id,user_id,status,submitted_at,' + REQUIRED_STATUS_COLS.join(',');
+    const update = { ...changes, status: 'pending', submitted_at: now, updated_at: now };
+
+    const updateExisting = () => supabaseAdmin
+      .from('agent_documents')
+      .update(update)
+      .eq('user_id', userId)
+      .select(SELECT)
+      .maybeSingle();
+
     try {
-      const userId = req.userId;
-      
-      
+      // Update first; insert only when the agent has no row yet. If two
+      // submissions race to create the row, the loser's insert hits the
+      // unique user_id and falls back to an update instead of failing.
+      let { data: savedDoc, error } = await updateExisting();
+      if (error) throw error;
 
-      const documentPayload = {
-        user_id:          userId,
-        incorporation_doc: uploaded.incorporation || null,
-        tourism_doc:       uploaded.tourism || null,
-        krapin_doc:        uploaded.krapin || null,
-        director_id_doc:   uploaded.director_id || null,
-        office_photo:      Array.isArray(uploaded.office_photo) ? uploaded.office_photo : (uploaded.office_photo ? [uploaded.office_photo] : null),
-        status:            'pending',
-        submitted_at:      new Date().toISOString(),
-      };
-
-      
-
-      // Check if record exists
-      const { data: existing, error: selectError } = await supabaseAdmin
-        .from('agent_documents')
-        .select('id')
-        .eq('user_id', userId)
-        .maybeSingle();
-
-      if (selectError) {
-        
-        throw new Error(`Database select failed: ${selectError.message}`);
+      if (!savedDoc) {
+        const ins = await supabaseAdmin
+          .from('agent_documents')
+          .insert({ user_id: userId, ...update })
+          .select(SELECT)
+          .single();
+        if (ins.error?.code === '23505') {
+          ({ data: savedDoc, error } = await updateExisting());
+          if (error) throw error;
+        } else if (ins.error) {
+          throw ins.error;
+        } else {
+          savedDoc = ins.data;
+        }
       }
 
-      
-
-      let savedDoc;
-
-      if (existing) {
-        
-        const { data, error } = await supabaseAdmin
-          .from('agent_documents')
-          .update({
-            incorporation_doc: uploaded.incorporation || null,
-            tourism_doc:       uploaded.tourism || null,
-            krapin_doc:        uploaded.krapin || null,
-            director_id_doc:   uploaded.director_id || null,
-            office_photo:      Array.isArray(uploaded.office_photo) ? uploaded.office_photo : (uploaded.office_photo ? [uploaded.office_photo] : null),
-            status:            'pending',
-            submitted_at:      new Date().toISOString(),
-            updated_at:        new Date().toISOString(),
-          })
-          .eq('user_id', userId)
-          .select('id,user_id,status,submitted_at')
-          .single();
-
-        if (error) {
-          
-          throw new Error(`Database update failed: ${error.message}`);
-        }
-        
-        savedDoc = data;
-      } else {
-        
-        const { data, error } = await supabaseAdmin
-          .from('agent_documents')
-          .insert(documentPayload)
-          .select('id,user_id,status,submitted_at')
-          .single();
-
-        if (error) {
-          
-          throw new Error(`Database insert failed: ${error.message}`);
-        }
-        
-        savedDoc = data;
+      // A rejected agent who has now replaced every rejected required
+      // document goes back to 'pending' (never to approved — only a
+      // superadmin can approve). Approved agents stay approved while the
+      // new files wait for review.
+      const stillRejected = REQUIRED_STATUS_COLS.some(c => savedDoc?.[c] === 'rejected');
+      if (!stillRejected) {
+        const { error: profErr } = await supabaseAdmin
+          .from('profiles')
+          .update({ verification_status: 'pending', updated_at: now })
+          .eq('id', userId)
+          .eq('verification_status', 'rejected');
+        if (profErr) console.error('[documents] profile status reset failed:', profErr.message);
       }
 
-      
       return res.json({
         success: true,
-        message: 'Documents uploaded successfully.',
+        message: 'Documents submitted for review.',
         data: {
           uploaded,
-          document: savedDoc,
+          resubmitted,
+          document: {
+            id: savedDoc?.id,
+            user_id: savedDoc?.user_id,
+            status: savedDoc?.status,
+            submitted_at: savedDoc?.submitted_at,
+          },
         },
       });
     } catch (error) {
-      
-      return res.status(500).json({ success: false, error: error.message || 'Failed to save documents.' });
+      console.error('[documents] save failed:', error?.message || error);
+      return res.status(500).json({ success: false, error: 'Your files were received but could not be saved. Please try again.' });
     }
   }
 );

@@ -13,7 +13,8 @@
     "test:images": "node --test --experimental-test-module-mocks \"tests/images/*.test.mjs\"",
     "test:packages": "node --test \"tests/packages/*.test.mjs\"",
     "lint": "eslint .",
-    "security-check": "npm audit && snyk test"
+    "security-check": "npm audit && snyk test",
+    "test:documents": "node --test --experimental-test-module-mocks \"tests/documents/*.test.mjs\""
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1006.0",
