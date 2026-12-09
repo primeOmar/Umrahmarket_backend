@@ -204,7 +204,10 @@ mock.module(APP('config/supabase.js'), {
   },
   defaultExport: db.client,
 });
-mock.module(APP('config/logger.js'), { defaultExport: noopLogger });
+mock.module(APP('config/logger.js'), {
+  defaultExport: noopLogger,
+  namedExports: Object.fromEntries(['logSecurityEvent', 'logAuthAttempt', 'logFileUpload', 'logSuspiciousActivity', 'logRateLimitExceeded', 'logAccountLockout'].map((n) => [n, () => {}])),
+});
 mock.module(APP('controllers/messagesController.js'), {
   namedExports: {
     createBookingMessage: async (...args) => { spies.bookingMessages.push(args); return { success: true }; },

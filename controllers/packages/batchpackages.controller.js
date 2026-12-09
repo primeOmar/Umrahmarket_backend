@@ -2,9 +2,11 @@ import { randomUUID } from 'crypto';
 import supabase from '../../config/supabase.js';
 import {
   handleDatabaseError, sanitizeText, sanitizeNumber, sanitizeDate, sanitizeTags,
-  sanitizePriceTiers, sanitizeCountryPricing, sanitizeCities, sanitizeCityHotels, parseImageUrls,
+  sanitizePriceTiers, sanitizeCountryPricing, sanitizeCities, sanitizeCityHotels, parseImageUrls, filterKeptImageUrls,
+  sanitizePublicText, sanitizePublicTags,
 } from './createpackages.controller.js';
-import { normaliseName } from '../../utils/packageNaming.js';
+import { normaliseName, ramadanPackageName } from '../../utils/packageNaming.js';
+import { ramadanInfo } from '../../utils/ramadan.js';
 import {
   ACTIVATION_LEAD_DAYS, MAX_BATCH_HORIZON_DAYS, MAX_BATCH_SIZE,
   addDays, todayUtc, activationDateFor, isInActivationWindow,
@@ -43,7 +45,13 @@ const cityLabel = (city) => city
   .map((s) => s.charAt(0).toUpperCase() + s.slice(1))
   .join(' ');
 
-function distinctBatchName({ type, cities, duration, departure, stars, hotel }, taken) {
+function distinctBatchName({ type, cities, duration, departure, returnDate, stars, hotel }, taken) {
+  // Umrah departures that fall in Ramadan get a Ramadan name
+  // ("Ramadan 2027 Umrah — Last 10 Days · 12-Day Package from 26 Feb 2027 …").
+  const ramadan = type !== 'hajj' ? ramadanInfo(departure, returnDate, duration) : null;
+  if (ramadan) {
+    return ramadanPackageName({ ramadan, duration, departure, locationLabel: cities.map(cityLabel).join(', '), stars, hotel }, taken);
+  }
   const [y, m, d] = departure.split('-').map(Number);
   const when = `${d} ${MONTHS[(m || 1) - 1]} ${y}`;
   const typeLabel = type === 'hajj' ? 'Hajj' : 'Umrah';
@@ -157,11 +165,12 @@ export const createPackageBatch = async (req, res) => {
   const baseTiers = sanitizePriceTiers(t.price_tiers, price);
   const country_pricing = sanitizeCountryPricing(t.country_pricing);
   const uploaded = Array.isArray(req.imageUrls) ? req.imageUrls : [];
-  const image_urls = [...parseImageUrls(JSON.stringify(t.image_urls ?? [])), ...uploaded].slice(0, 10);
-  const description = sanitizeText(t.description, 1200) || null;
-  const highlights = sanitizeTags(t.highlights);
-  const inclusions = sanitizeTags(t.inclusions);
-  const exclusions = sanitizeTags(t.exclusions);
+  const kept = await filterKeptImageUrls(parseImageUrls(JSON.stringify(t.image_urls ?? [])), req.user?.id ?? req.userId);
+  const image_urls = [...kept, ...uploaded].slice(0, 10);
+  const description = sanitizePublicText(t.description, 1200) || null;
+  const highlights = sanitizePublicTags(t.highlights);
+  const inclusions = sanitizePublicTags(t.inclusions);
+  const exclusions = sanitizePublicTags(t.exclusions);
   const min_group_size = sanitizeNumber(t.min_group_size) ?? 1;
   const max_group_size = sanitizeNumber(t.max_group_size) ?? 50;
 
@@ -205,7 +214,7 @@ export const createPackageBatch = async (req, res) => {
       });
 
       rows.push({
-        name: distinctBatchName({ type, cities, duration: dep.nights, departure: dep.date, stars, hotel: dep.hotels.makkah.name }, taken),
+        name: distinctBatchName({ type, cities, duration: dep.nights, departure: dep.date, returnDate: dep.returnDate, stars, hotel: dep.hotels.makkah.name }, taken),
         type, location,
         cities,
         city_hotels: sanitizeCityHotels(extraHotels, cities),

@@ -52,3 +52,44 @@ export function uniquePackageName(spec, taken) {
 }
 
 export const normaliseName = norm;
+export const locationLabelFor = (location) => LOCATION_LABELS[location] || LOCATION_LABELS.makkah_madinah;
+
+// ── Ramadan packages ────────────────────────────────────────────────────────
+// Umrah trips that fall in Ramadan are named for the part of Ramadan they
+// cover — "First 10 Days", "Last 10 Days + Eid", "Full Ramadan" … — which is
+// how pilgrims search and compare them. Names are unique per agent: the exact
+// departure date is always in the name, then the Makkah hotel, then "#n".
+const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+function buildRamadan({ ramadan, duration, departure, locationLabel, stars, hotel }, withHotel) {
+  const [y, m, d] = departure.split('-').map(Number);
+  const nights = Number(duration) > 0 ? `${Number(duration)}-Day ` : '';
+  let name = `Ramadan ${ramadan.year} Umrah — ${ramadan.label} · ${nights}Package from ${d} ${SHORT_MONTHS[m - 1]} ${y}`;
+  // Optional parts, most useful first; each is added only if it still fits.
+  const optional = [
+    withHotel && hotel ? ` · ${hotel}` : '',
+    locationLabel ? ` — ${locationLabel}` : '',
+    stars ? ` (${stars}★ Hotels)` : '',
+    ` | Book from ${SEO_TARGET_MARKET}`,
+  ];
+  for (const part of optional) if (part && name.length + part.length <= MAX_NAME_LEN) name += part;
+  return name.slice(0, MAX_NAME_LEN).trimEnd();
+}
+
+/**
+ * @param {{ ramadan: object, duration: number, departure: string, locationLabel?: string, stars?: number, hotel?: string }} spec
+ * @param {Set<string>} taken  normalised names already used by this agent; the result is added
+ */
+export function ramadanPackageName(spec, taken) {
+  for (const withHotel of [false, true]) {
+    const candidate = buildRamadan(spec, withHotel);
+    if (!taken.has(norm(candidate))) { taken.add(norm(candidate)); return candidate; }
+  }
+  const base = buildRamadan(spec, true);
+  for (let n = 2; n < 1000; n++) {
+    const suffix = ` #${n}`;
+    const candidate = base.slice(0, MAX_NAME_LEN - suffix.length).trimEnd() + suffix;
+    if (!taken.has(norm(candidate))) { taken.add(norm(candidate)); return candidate; }
+  }
+  throw new Error('Could not generate a unique package name');
+}

@@ -4,6 +4,11 @@ import { fileTypeFromBuffer } from 'file-type';
 import crypto from 'crypto';
 import path from 'path';
 import logger, { logFileUpload, logSuspiciousActivity } from '../../config/logger.js';
+import { redactContactDetails } from '../../lib/contactRedaction.js';
+
+// Blur contact / payment details in public package photos. On by default;
+// PACKAGE_IMAGE_REDACTION=off is an emergency switch only.
+const PACKAGE_IMAGE_REDACTION = String(process.env.PACKAGE_IMAGE_REDACTION || 'on').toLowerCase() !== 'off';
 
 /**
  * Cloudflare R2 Upload Middleware
@@ -82,9 +87,11 @@ export const parseFormData = (req, res, next) => {
 export const uploadImagesToR2 = async (req, res, next) => {
   try {
     const files = req.files ?? [];
-    if (files.length === 0) { req.imageUrls = []; return next(); }
+    if (files.length === 0) { req.imageUrls = []; req.imageRedactions = []; return next(); }
 
     const urls = [];
+    const ready = []; // { body, mime, ext } — every file is checked and cleaned before ANY upload
+    const redactions = [];
 
     for (const file of files) {
       const buffer = file.buffer;
@@ -107,20 +114,49 @@ export const uploadImagesToR2 = async (req, res, next) => {
         return res.status(400).json({ success: false, error: 'File contains executable code and was rejected.' });
       }
 
+      ready.push({ body: buffer, mime: detected.mime, ext: `.${detected.ext}` });
+    }
+
+    // Package photos are public: blur phone numbers, emails, websites and
+    // bank / M-Pesa details, and strip metadata (GPS etc.). Photos are
+    // scanned in parallel (bounded by the OCR worker pool). Fail closed —
+    // if any photo can't be checked, nothing is uploaded.
+    if (PACKAGE_IMAGE_REDACTION) {
+      try {
+        const cleaned = await Promise.all(ready.map((f) => redactContactDetails(f.body, f.mime)));
+        cleaned.forEach((c, i) => {
+          ready[i].body = c.buffer;
+          if (c.redactions.length) {
+            redactions.push({ file: i, regions: c.redactions.length, types: [...new Set(c.redactions.flatMap((r) => r.types))] });
+          }
+        });
+      } catch (err) {
+        logger.error('Package image contact scan failed', { error: err.message, userId: req.userId });
+        return res.status(503).json({
+          success: false,
+          error: "We couldn't check your photos for contact details right now. Please try again in a minute.",
+        });
+      }
+    }
+
+    for (const { body, mime, ext } of ready) {
       const uid = crypto.randomBytes(16).toString('hex');
-      const ext = path.extname(file.originalname).toLowerCase() || `.${detected.ext}`;
       const key = `packages/${req.userId ?? 'anon'}/${Date.now()}-${uid}${ext}`;
 
       await R2.send(new PutObjectCommand({
-        Bucket: BUCKET, Key: key, Body: buffer, ContentType: detected.mime,
+        Bucket: BUCKET, Key: key, Body: body, ContentType: mime,
       }));
 
       const publicUrl = `${PUBLIC_URL}/${key}`;
       urls.push(publicUrl);
-      logFileUpload(req.userId, key, detected.mime, buffer.length, true, req.ip);
+      logFileUpload(req.userId, key, mime, body.length, true, req.ip);
     }
 
+    if (redactions.length) {
+      logger.warn('SECURITY: contact details blurred in package photos', { userId: req.userId, redactions });
+    }
     req.imageUrls = urls;
+    req.imageRedactions = redactions;
     next();
 
   } catch (error) {

@@ -1,5 +1,8 @@
 import supabase from '../../config/supabase.js';
 import { deleteImagesFromR2 } from '../../middleware/uploads/Uploadtocloudflare.js';
+import { maskContactDetails } from '../../lib/contactRedaction.js';
+import { normaliseName, ramadanPackageName, locationLabelFor } from '../../utils/packageNaming.js';
+import { ramadanInfo } from '../../utils/ramadan.js';
 
 export const handleDatabaseError = (res, error) => {
   
@@ -42,6 +45,31 @@ function sanitizeDatePair(inRaw, outRaw) {
   if (!inD || !outD) return { in: null, out: null };
   if (new Date(outD) <= new Date(inD)) return { in: null, out: null };
   return { in: inD, out: outD };
+}
+
+// Public package text: contact / payment details (phones, emails, websites,
+// Paybill / account numbers) are masked as "••••" so buyers can't take the
+// booking off-platform. Hotel address fields are NOT run through this: they
+// legitimately hold Google Maps links.
+export const sanitizePublicText = (value, maxLen) => maskContactDetails(sanitizeText(value, maxLen));
+export const sanitizePublicTags = (arr, maxLen, maxCount) => sanitizeTags(arr, maxLen, maxCount).map(maskContactDetails);
+
+/**
+ * Umrah trips that fall in Ramadan are named by the part of Ramadan they
+ * cover, unique among this agent's packages (excludeId = the package being
+ * edited, so re-saving keeps its own name). Returns null for non-Ramadan trips,
+ * which keep the name the dashboard generated.
+ */
+export async function ramadanNameFor({ type, available_from, available_to, duration, location, makkah_hotel_rating, madinah_hotel_rating, hotel, agentId, excludeId }) {
+  if (type === 'hajj' || !available_from) return null;
+  const ramadan = ramadanInfo(available_from, available_to, duration);
+  if (!ramadan) return null;
+  const { data } = await supabase.from('packages').select('id, name').eq('created_by', agentId);
+  const taken = new Set((data || []).filter((p) => p.id !== excludeId).map((p) => normaliseName(p.name || '')));
+  const stars = Math.max(Number(makkah_hotel_rating) || 0, Number(madinah_hotel_rating) || 0) || null;
+  return ramadanPackageName({
+    ramadan, duration, departure: available_from, locationLabel: locationLabelFor(location), stars, hotel,
+  }, taken);
 }
 
 export function sanitizeTags(arr, maxLen = 80, maxCount = 30) {
@@ -215,6 +243,25 @@ export function parseImageUrls(raw) {
   }
 }
 
+/**
+ * "Kept" photo URLs come from the client, so they could point anywhere —
+ * including an un-blurred poster hosted elsewhere, which would bypass the
+ * contact-detail redaction in uploadImagesToR2. Keep a URL only if it is one
+ * of our own (already redacted) package uploads, or a photo already on one
+ * of this agent's packages (e.g. older stock images).
+ */
+export async function filterKeptImageUrls(urls, agentId) {
+  if (!urls.length) return [];
+  const ownPrefix = process.env.CLOUDFLARE_R2_PUBLIC_URL ? `${process.env.CLOUDFLARE_R2_PUBLIC_URL}/packages/` : null;
+  const outside = urls.filter((u) => !ownPrefix || !u.startsWith(ownPrefix));
+  let known = new Set();
+  if (outside.length && agentId) {
+    const { data } = await supabase.from('packages').select('image_urls').eq('created_by', agentId);
+    known = new Set((data || []).flatMap((p) => (Array.isArray(p.image_urls) ? p.image_urls : [])));
+  }
+  return urls.filter((u) => (ownPrefix && u.startsWith(ownPrefix)) || known.has(u));
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // createPackage  POST /api/packages
 // ─────────────────────────────────────────────────────────────────────────────
@@ -238,10 +285,10 @@ export const createPackage = async (req, res) => {
   };
 
   // ── Sanitise ────────────────────────────────────────────────────────────────
-  const name          = sanitizeText(req.body.name, 120);
+  let name            = sanitizePublicText(req.body.name, 120);
   const type          = ALLOWED_TYPES.includes(req.body.type) ? req.body.type : null;
   const location      = ALLOWED_LOCATIONS.includes(req.body.location) ? req.body.location : null;
-  const description   = sanitizeText(req.body.description, 1200);
+  const description   = sanitizePublicText(req.body.description, 1200);
 
   const price          = sanitizeNumber(req.body.price);
   const original_price = sanitizeNumber(req.body.original_price);
@@ -270,9 +317,9 @@ const madinah_hotel_distance = sanitizeText(req.body.madinah_hotel_distance, 30)
   const { in: madinah_check_in_date, out: madinah_check_out_date } =
     sanitizeDatePair(req.body.madinah_check_in_date, req.body.madinah_check_out_date);
 
-  const highlights = sanitizeTags(parseArray('highlights'));
-  const inclusions = sanitizeTags(parseArray('inclusions'));
-  const exclusions = sanitizeTags(parseArray('exclusions'));
+  const highlights = sanitizePublicTags(parseArray('highlights'));
+  const inclusions = sanitizePublicTags(parseArray('inclusions'));
+  const exclusions = sanitizePublicTags(parseArray('exclusions'));
 
   // Full city list + per-city hotel details for anything beyond Makkah/
   // Madinah (Jeddah, Dubai, Riyadh, Taif, or a custom-typed city) — see the
@@ -288,7 +335,7 @@ const madinah_hotel_distance = sanitizeText(req.body.madinah_hotel_distance, 30)
 
   // existing_image_urls carries over photos when duplicating a package;
   // req.imageUrls is whatever uploadImagesToR2 just uploaded fresh.
-  const keptImageUrls = parseImageUrls(req.body.existing_image_urls);
+  const keptImageUrls = await filterKeptImageUrls(parseImageUrls(req.body.existing_image_urls), req.user?.id);
   const uploadedUrls  = Array.isArray(req.imageUrls) ? req.imageUrls : [];
   const image_urls    = [...keptImageUrls, ...uploadedUrls].slice(0, 10);
 
@@ -296,6 +343,9 @@ const madinah_hotel_distance = sanitizeText(req.body.madinah_hotel_distance, 30)
   const currentTime = new Date().toISOString();
 
   // ── Validate required fields ─────────────────────────────────────────────────
+  // Ramadan trips get a unique "Ramadan <year> Umrah — First/Last 10 Days …" name.
+  name = (await ramadanNameFor({ type, available_from, available_to, duration, location, makkah_hotel_rating, madinah_hotel_rating, hotel: makkah_hotel_name, agentId: userId })) || name;
+
   if (!name || !type || !location || !price || !duration) {
     return res.status(400).json({
       success: false,
@@ -437,10 +487,10 @@ export const updatePackage = async (req, res) => {
   };
 
   // ── Sanitise (mirrors createPackage) ──────────────────────────────────────
-  const name          = sanitizeText(req.body.name, 120);
+  let name            = sanitizePublicText(req.body.name, 120);
   const type          = ALLOWED_TYPES.includes(req.body.type) ? req.body.type : null;
   const location      = ALLOWED_LOCATIONS.includes(req.body.location) ? req.body.location : null;
-  const description   = sanitizeText(req.body.description, 1200);
+  const description   = sanitizePublicText(req.body.description, 1200);
 
   const price          = sanitizeNumber(req.body.price);
   const original_price = sanitizeNumber(req.body.original_price);
@@ -469,9 +519,9 @@ export const updatePackage = async (req, res) => {
   const { in: madinah_check_in_date, out: madinah_check_out_date } =
     sanitizeDatePair(req.body.madinah_check_in_date, req.body.madinah_check_out_date);
 
-  const highlights = sanitizeTags(parseArray('highlights'));
-  const inclusions = sanitizeTags(parseArray('inclusions'));
-  const exclusions = sanitizeTags(parseArray('exclusions'));
+  const highlights = sanitizePublicTags(parseArray('highlights'));
+  const inclusions = sanitizePublicTags(parseArray('inclusions'));
+  const exclusions = sanitizePublicTags(parseArray('exclusions'));
 
   // Full city list + per-city hotel details — see createPackage above for
   // the full rationale, kept identical here so create/edit never drift.
@@ -479,9 +529,11 @@ export const updatePackage = async (req, res) => {
   const city_hotels = sanitizeCityHotels(req.body.city_hotels, cities);
   const needsMadinah = cities.includes('madinah') || (location && location !== 'makkah');
 
-  const keptImageUrls = parseImageUrls(req.body.existing_image_urls);
+  const keptImageUrls = await filterKeptImageUrls(parseImageUrls(req.body.existing_image_urls), userId);
   const uploadedUrls  = Array.isArray(req.imageUrls) ? req.imageUrls : [];
   const image_urls    = [...keptImageUrls, ...uploadedUrls].slice(0, 10);
+
+  name = (await ramadanNameFor({ type, available_from, available_to, duration, location, makkah_hotel_rating, madinah_hotel_rating, hotel: makkah_hotel_name, agentId: userId, excludeId: id })) || name;
 
   if (!name || !type || !location || !price || !duration) {
     return res.status(400).json({

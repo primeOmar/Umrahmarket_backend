@@ -1,4 +1,5 @@
 import supabase from '../../config/supabase.js';
+import { maskContactDetails } from '../../lib/contactRedaction.js';
 
 // GET /api/packages/:id/itinerary  — public
 export const getItinerary = async (req, res) => {
@@ -37,9 +38,9 @@ export const saveItinerary = async (req, res) => {
   // Sanitise days: strip to allowed shape only
   const clean = days.slice(0, 60).map((d, i) => ({
     day: i + 1,
-    title: String(d.title ?? '').replace(/<[^>]*>/g, '').slice(0, 120),
+    title: maskContactDetails(String(d.title ?? '').replace(/<[^>]*>/g, '').slice(0, 120)),
     activities: Array.isArray(d.activities)
-      ? d.activities.slice(0, 20).map((a) => String(a).replace(/<[^>]*>/g, '').slice(0, 200)).filter(Boolean)
+      ? d.activities.slice(0, 20).map((a) => maskContactDetails(String(a).replace(/<[^>]*>/g, '').slice(0, 200))).filter(Boolean)
       : [],
   }));
 
