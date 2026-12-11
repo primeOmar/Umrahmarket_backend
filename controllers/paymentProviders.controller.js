@@ -5,13 +5,15 @@
 // Guardrails (PAYMENTS_MASTER_PLAN.md, owner amendment):
 //   • PesaPal can never be disabled from here. That needs the owner's explicit approval.
 //   • A provider can only be enabled once its flow is built and its env is present;
-//     Safaricom also needs a collection tariff in effect (else every quote fails).
+//     Safaricom also needs a collection tariff in effect: the pilgrim pays the
+//     M-Pesa transaction fee on top, and without a tariff every quote is refused.
 //   • Only the checkout flag, order and label change here. Commission and fee
 //     models are code-versioned and not editable. Callback/IPN/webhook endpoints
 //     are never affected: in-flight payments always settle.
 //   • Every change is audit-logged.
 import { supabaseAdmin } from '../config/supabase.js';
 import { listProviders, invalidateProviderCache } from '../services/payments/providers.registry.js';
+import { loadSafaricomTariffs, hasCollectionTariff } from '../services/payments/mpesaTariffs.js';
 
 const MISSING_TABLE_CODES = new Set(['42P01', 'PGRST205']);
 const SETTLEMENT_MODE = { pesapal: 'manual_superadmin', paystack: 'provider_split', safaricom: 'automated_b2b_b2c' };
@@ -29,14 +31,6 @@ async function audit(req, action, code, reason) {
 }
 
 const missingEnv = (p) => (p.env || []).filter((k) => !process.env[k]);
-
-async function hasCollectionTariff() {
-  const { data, error } = await supabaseAdmin.from('provider_tariffs')
-    .select('id, effective_from').eq('provider', 'safaricom').eq('kind', 'collection');
-  if (error) return false;
-  const now = Date.now();
-  return (data || []).some((t) => new Date(t.effective_from).getTime() <= now);
-}
 
 /** GET / : every provider with its settings, readiness and the data source. */
 export const adminListProviders = async (_req, res) => {
@@ -93,8 +87,8 @@ export const adminUpdateProvider = async (req, res) => {
     if (!current.implemented) return res.status(409).json({ success: false, code: 'NOT_IMPLEMENTED', message: 'This provider is not available yet.' });
     const missing = missingEnv(current);
     if (missing.length) return res.status(409).json({ success: false, code: 'MISSING_ENV', missingEnv: missing, message: `Server is missing: ${missing.join(', ')}` });
-    if (code === 'safaricom' && !(await hasCollectionTariff())) {
-      return res.status(409).json({ success: false, code: 'NO_TARIFF', message: 'Add the current M-PESA collection tariff bands first; without them every quote is refused.' });
+    if (code === 'safaricom' && !hasCollectionTariff(await loadSafaricomTariffs({ fresh: true }).catch(() => []))) {
+      return res.status(409).json({ success: false, code: 'NO_TARIFF', message: 'Add the current M-Pesa transaction fee bands (M-Pesa tariffs) first: pilgrims pay this fee on top, so without them every M-Pesa payment is refused.' });
     }
   }
 

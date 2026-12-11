@@ -13,6 +13,7 @@ import accountingRouter from './accounting.routes.js';
 import {
   loadFinancials, financialsFor, providerFigures, providerApiFields, manualDisburseRefusal, receiptLines,
 } from '../services/payments/accountingOverlay.js';
+import { applyCutOverrides, heldApiFields } from '../services/payments/agentCut.js';
 import blogRouter from './blog.routes.js';
 import taskRouter from './task.routes.js';
 import whatsappAdminRouter from './whatsappRoutes.js';
@@ -2117,6 +2118,8 @@ router.get('/accounting/transactions', authenticateSuperadmin, async (req, res) 
 
     const { data: payments, error } = await query;
     if (error) throw error;
+    // Payments stamped with the standard 6% (agent_cut_pct) use it instead of the package %.
+    await applyCutOverrides(payments);
 
     // Fetch client profiles separately (no direct FK from payments → profiles)
     const userIds = [...new Set((payments || []).map(p => p.user_id).filter(Boolean))];
@@ -2145,6 +2148,7 @@ router.get('/accounting/transactions', authenticateSuperadmin, async (req, res) 
       const client     = clientMap.get(p.user_id) ?? null;
       return {
         ...(pf ? providerApiFields(pf) : {}),
+        ...heldApiFields(p),
         id:               p.id,
         packageId:        p.package_id,
         packageName:      p.package?.name ?? '\u2014',
@@ -2187,10 +2191,27 @@ router.post('/accounting/transactions/:id/disburse', authenticateSuperadmin, asy
     const fin = await financialsFor(id);
     if (fin) return res.status(409).json({ success: false, code: 'PROVIDER_SETTLED', message: manualDisburseRefusal(fin) });
     if (payment.disbursed) return res.status(409).json({ success: false, message: 'Already disbursed' });
+    await applyCutOverrides([payment]);
+
+    // Payments on the standard 6%: the actual bank / M-Pesa cost of sending the
+    // money may be recorded here. It is Umrah Market's cost (inside the 6%), kept
+    // for the books only; the agency always receives price − 6%.
+    let payoutFee = null;
+    const rawFee = req.body?.transferFeeKes;
+    if (payment.agent_cut_pct != null && rawFee != null && rawFee !== '') {
+      const n = Number(rawFee);
+      if (!Number.isFinite(n) || n < 0 || n > 50_000) {
+        return res.status(422).json({ success: false, message: 'Enter the transfer cost in KES (0 to 50,000).' });
+      }
+      payoutFee = Math.round(n * 100) / 100;
+    }
 
     const { error: updateErr } = await supabase
       .from('payments')
-      .update({ disbursed: true, disbursed_at: new Date().toISOString(), disbursed_by: String(req.superadmin.id) })
+      .update({
+        disbursed: true, disbursed_at: new Date().toISOString(), disbursed_by: String(req.superadmin.id),
+        ...(payoutFee != null ? { payout_fee_kes: payoutFee } : {}),
+      })
       .eq('id', id).eq('disbursed', false);
     if (updateErr) throw updateErr;
 
@@ -2200,8 +2221,8 @@ router.post('/accounting/transactions/:id/disburse', authenticateSuperadmin, asy
     const agentShare = amount - (amount * pct) / 100;
 
     await logAuditAction(req.superadmin.id, 'DISBURSE_TRANSACTION', 'transaction', id,
-      `Disbursed KES ${agentShare.toLocaleString()} to agent`, 'success', '', req);
-    res.json({ success: true, message: 'Transaction marked as disbursed', data: { id, disbursedAt: new Date().toISOString(), agentShare } });
+      `Disbursed KES ${agentShare.toLocaleString()} to agent${payoutFee != null ? ` (transfer cost KES ${payoutFee.toLocaleString()} paid by Umrah Market)` : ''}`, 'success', '', req);
+    res.json({ success: true, message: 'Transaction marked as disbursed', data: { id, disbursedAt: new Date().toISOString(), agentShare, payoutFeeKes: payoutFee } });
   } catch (err) {
     
     res.status(500).json({ success: false, message: 'Failed to mark as disbursed' });
@@ -2223,6 +2244,7 @@ router.get('/accounting/transactions/:id/receipt', authenticateSuperadmin, async
       `)
       .eq('id', id).single();
     if (fetchErr || !payment) return res.status(404).json({ success: false, message: 'Transaction not found' });
+    await applyCutOverrides([payment]);
 
     const DEFAULT_PROFIT_PERCENTAGE = Number(process.env.PLATFORM_PROFIT_PERCENTAGE ?? 10);
     const amount     = Number(payment.amount_kes ?? 0);
@@ -2286,7 +2308,7 @@ router.get('/accounting/transactions/:id/receipt', authenticateSuperadmin, async
         }))
       : [
       { label: 'Package Revenue (Client Paid)', value: `KES ${amount.toLocaleString('en-KE', { minimumFractionDigits: 2 })}`,     bold: false },
-      { label: `Platform Fee (${pct}%)`,         value: `KES ${profit.toLocaleString('en-KE',  { minimumFractionDigits: 2 })}`,     bold: false },
+      { label: payment.agent_cut_pct != null ? `Standard deduction (${pct}%, includes all transaction costs)` : `Platform Fee (${pct}%)`, value: `KES ${profit.toLocaleString('en-KE',  { minimumFractionDigits: 2 })}`,     bold: false },
       { label: 'Agent Disbursement',             value: `KES ${agentShare.toLocaleString('en-KE', { minimumFractionDigits: 2 })}`, bold: true  },
     ];
     let ry = tableTop + 28;
@@ -2336,6 +2358,7 @@ router.post('/accounting/transactions/:id/email', authenticateSuperadmin, async 
       .eq('id', id).single();
     if (fetchErr || !payment) return res.status(404).json({ success: false, message: 'Transaction not found' });
 
+    await applyCutOverrides([payment]);
     const recipient = (req.body.email || payment.package?.agent?.email || payment.client?.email || '').trim();
     if (!recipient || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient))
       return res.status(422).json({ success: false, message: 'No valid recipient email provided' });
@@ -2375,7 +2398,7 @@ router.post('/accounting/transactions/:id/email', authenticateSuperadmin, async 
         footY = ly + 15;
       } else {
       doc.text(`Revenue:           KES ${amount.toLocaleString('en-KE', { minimumFractionDigits: 2 })}`, 60, 245);
-      doc.text(`Platform Fee(${pct}%): KES ${profit.toLocaleString('en-KE',  { minimumFractionDigits: 2 })}`, 60, 265);
+      doc.text(`${payment.agent_cut_pct != null ? 'Standard deduction' : 'Platform Fee'}(${pct}%): KES ${profit.toLocaleString('en-KE',  { minimumFractionDigits: 2 })}`, 60, 265);
       doc.font('Helvetica-Bold').text(`Agent Disbursement: KES ${agentShare.toLocaleString('en-KE', { minimumFractionDigits: 2 })}`, 60, 285);
       }
       doc.font('Helvetica').fontSize(9).fill('#64748B')

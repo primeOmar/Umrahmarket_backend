@@ -64,7 +64,7 @@ test('PesaPal order and label can change (audited); it stays enabled', async () 
   assert.match(audits()[0].reason, /checkout_priority=3/);
 });
 
-test('Safaricom: refused without a collection tariff, enabled once one exists, then offered at checkout', async () => {
+test('Safaricom: refused without M-Pesa fee bands (the pilgrim pays the fee on top), enabled once they exist', async () => {
   let res = await as('safaricom', { enabled: true });
   assert.equal(res.statusCode, 409);
   assert.equal(res.body.code, 'NO_TARIFF');

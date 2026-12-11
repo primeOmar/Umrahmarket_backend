@@ -19,6 +19,15 @@ const MISSING_TABLE_CODES = new Set(['42P01', 'PGRST205', 'PGRST200']);
 const BATCH = 100;
 
 const r2 = (n) => Math.round(Number(n) * 100) / 100;
+
+/**
+ * Who paid the provider fees in a snapshot. Current models (6% inclusive):
+ * 'umrahmarket' (out of the 6%, never deducted from the agency). Older 3.5%
+ * snapshots: Paystack fee 'agency'; Safaricom disbursement fee (bearer null)
+ * deducted from the agency too.
+ */
+export const feesBorneBy = (fin) =>
+  fin?.processing_fee_bearer === 'umrahmarket' ? 'umrahmarket' : 'agency';
 const num = (v) => (v == null ? null : Number(v));
 
 const isMissingTable = (error) =>
@@ -85,6 +94,7 @@ export function providerFigures(fin, payment = {}) {
     provider: fin.provider,
     currency: fin.currency,
     commissionRatePct: Number(fin.commission_rate_pct),
+    feesBorneBy: feesBorneBy(fin),
     settlementStatus: fin.settlement_status,
     settlementReference: fin.settlement_reference ?? null,
     settledAt: fin.settled_at ?? null,
@@ -115,6 +125,7 @@ export function providerApiFields(pf) {
     settlementReference: pf.settlementReference,
     settledAt: pf.settledAt,
     settledBy: pf.settledBy,
+    feesBorneBy: pf.feesBorneBy,
     manualDisburseAllowed: false,
     breakdown: { currency: pf.currency, commissionRatePct: pf.commissionRatePct, ...pf.original },
   };
@@ -132,10 +143,16 @@ export function receiptLines(pf) {
   const k = pf.kes;
   const lines = [
     { label: 'Package Price (Client Paid)', value: k.gross },
-    { label: `Platform Commission (${pf.commissionRatePct}%)`, value: k.commission },
+    { label: pf.feesBorneBy === 'umrahmarket'
+      ? `Standard deduction (${pf.commissionRatePct}%, includes all transaction costs)`
+      : `Platform Commission (${pf.commissionRatePct}%)`, value: k.commission },
   ];
-  if (k.processingFee) lines.push({ label: 'Payment Processing Fee (agency)', value: k.processingFee });
-  if (k.disbursementFee) lines.push({ label: 'M-PESA Disbursement Fee (agency)', value: k.disbursementFee });
+  // Provider fees are listed as agency deductions only on old snapshots where the
+  // agency paid them. Under the 6% they are Umrah Market's cost, inside the 6%.
+  if (pf.feesBorneBy === 'agency') {
+    if (k.processingFee) lines.push({ label: 'Payment Processing Fee (agency)', value: k.processingFee });
+    if (k.disbursementFee) lines.push({ label: 'M-PESA Disbursement Fee (agency)', value: k.disbursementFee });
+  }
   lines.push({ label: pf.provider === 'paystack' ? 'Agency Settlement (Paystack split)' : 'Agency Settlement (M-PESA payout)', value: pf.agentShareKes, bold: true });
   return lines;
 }

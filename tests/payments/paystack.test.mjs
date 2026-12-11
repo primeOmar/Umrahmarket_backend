@@ -54,7 +54,7 @@ async function initPayment(body) {
 beforeEach(() => setup());
 
 // ── initialize ──────────────────────────────────────────────────────────────
-test('initialize KES: 3.5% split to the agency subaccount, agency bears fees', async () => {
+test('initialize KES: standard 6% split, Umrah Market bears Paystack fees', async () => {
   const res = await init();
   assert.equal(res.body.success, true);
   assert.match(res.body.authorizationUrl, /^https:\/\/checkout\.paystack\.com\//);
@@ -62,8 +62,9 @@ test('initialize KES: 3.5% split to the agency subaccount, agency bears fees', a
   const call0 = paystack.calls.find((c) => c.url.endsWith('/transaction/initialize'));
   assert.equal(call0.body.amount, 26390000);              // KES 263,900 in cents
   assert.equal(call0.body.currency, 'KES');
-  assert.equal(call0.body.transaction_charge, 923650);   // 3.5%
-  assert.equal(call0.body.bearer, 'subaccount');
+  assert.equal(call0.body.transaction_charge, 1583400);  // 6%
+  assert.equal(call0.body.bearer, 'account');             // Paystack's fee comes out of the 6%
+  assert.equal(call0.body.channels, undefined, 'local: every Paystack channel');
   assert.equal(call0.body.subaccount, 'ACCT_agency1');
   assert.equal(call0.body.email, USER.email);
   assert.equal(call0.body.callback_url, `https://test.invalid/payment/callback/${PKG_ID}`);
@@ -76,7 +77,40 @@ test('initialize KES: 3.5% split to the agency subaccount, agency bears fees', a
   assert.equal(row.amount_kes, 263900);
   assert.equal(row.paystack_reference, res.body.reference);
   assert.equal(row.paystack_access_code, res.body.accessCode);
+  assert.equal(row.card_region, 'local');
+  assert.equal(row.card_surcharge, 0);
   assert.equal(pesapal.calls.length, 0, 'PesaPal is never contacted');
+});
+
+test('international card: pilgrim pays +1.3% (card only), agency still receives price − 6%', async () => {
+  const res = await init({ cardRegion: 'international' });
+  assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+  const call0 = paystack.calls.find((c) => c.url.endsWith('/transaction/initialize'));
+  assert.equal(call0.body.amount, 26390000 + 343070);
+  assert.equal(call0.body.transaction_charge, 1583400 + 343070);
+  assert.deepEqual(call0.body.channels, ['card']);
+  const p = payments()[0];
+  assert.equal(p.card_region, 'international');
+  assert.equal(p.card_surcharge, 3430.7);
+
+  // Paid the price only → amount mismatch; paid price + 1.3% → success.
+  paystack.transactions[p.paystack_reference] = successTx(p, { amount: 26733070, fees: 1015855 });
+  const ok = await verify(p.paystack_reference);
+  assert.equal(ok.body.status, 'SUCCESS');
+  const [fin] = db.table('payment_financials');
+  assert.equal(fin.expected_settlement, 248066);
+  assert.equal(fin.collection_fee, 3430.7);
+  assert.equal(fin.processing_fee_bearer, 'umrahmarket');
+
+  assert.equal((await init({ cardRegion: 'mars' })).statusCode, 400);
+});
+
+test('international card: the price without the +1.3% is refused', async () => {
+  const p = await initPayment({ cardRegion: 'international' });
+  paystack.transactions[p.paystack_reference] = successTx(p);   // price only
+  await verify(p.paystack_reference);
+  assert.equal(p.status, 'FAILED');
+  assert.equal(bookings().length, 0);
 });
 
 test('initialize USD charges the USD package price', async () => {
@@ -86,7 +120,7 @@ test('initialize USD charges the USD package price', async () => {
   const call0 = paystack.calls.find((c) => c.url.endsWith('/transaction/initialize'));
   assert.equal(call0.body.amount, 200000);
   assert.equal(call0.body.currency, 'USD');
-  assert.equal(call0.body.transaction_charge, 7000);
+  assert.equal(call0.body.transaction_charge, 12000);   // 6%
 });
 
 test('initialize refuses when Paystack is disabled, the agency is not onboarded, or no email', async () => {
@@ -144,13 +178,13 @@ test('verify success: payment SUCCESS, PAYSTACK booking, frozen financials, mess
   assert.equal(fin.payment_id, p.id);
   assert.equal(fin.provider, 'paystack');
   assert.equal(fin.gross_amount, 263900);
-  assert.equal(fin.commission_rate_pct, 3.5);
-  assert.equal(fin.commission_amount, 9236.5);
-  assert.equal(fin.processing_fee, 3890);
-  assert.equal(fin.processing_fee_bearer, 'agency');
-  assert.equal(fin.expected_settlement, 250773.5);
+  assert.equal(fin.commission_rate_pct, 6);
+  assert.equal(fin.commission_amount, 15834);
+  assert.equal(fin.processing_fee, 3890);               // Umrah Market's cost
+  assert.equal(fin.processing_fee_bearer, 'umrahmarket');
+  assert.equal(fin.expected_settlement, 248066);        // price − 6%
   assert.equal(fin.settlement_status, 'SETTLED', 'split is final at payment time');
-  assert.equal(fin.actual_settlement, 250773.5);
+  assert.equal(fin.actual_settlement, 248066);
   assert.equal(fin.settlement_reference, '4099260516');
 
   // Paid by the split: out of the manual "pending disbursement" queue.
@@ -246,7 +280,7 @@ test('admin: create then update an agency subaccount, audited', async () => {
   assert.equal(res.statusCode, 200);
   assert.equal(res.body.data.subaccountCode, 'ACCT_test_new');
   const created = paystack.calls.find((c) => c.method === 'POST' && c.url.endsWith('/subaccount'));
-  assert.equal(created.body.percentage_charge, 3.5);
+  assert.equal(created.body.percentage_charge, 6);
   const [acct] = db.table('agency_payout_accounts');
   assert.equal(acct.paystack_subaccount_code, 'ACCT_test_new');
   assert.ok(acct.verified_at);

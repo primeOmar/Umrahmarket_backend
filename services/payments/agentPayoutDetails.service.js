@@ -19,6 +19,7 @@
 import { supabaseAdmin } from '../../config/supabase.js';
 import { encryptField, decryptField, last4 } from '../../utils/fieldCrypto.js';
 import { createSubaccount, updateSubaccount, listBanks } from './paystack.client.js';
+import { AGENT_CUT_PCT } from './agentCutPolicy.js';
 
 export class PayoutDetailsError extends Error {
   constructor(message, status = 400, code = undefined) {
@@ -325,8 +326,8 @@ export async function approveSubmission(id, superadminId, expectedUpdatedAt) {
         business_name: (profile?.company_name || row.account_name).slice(0, 100),
         settlement_bank: row.bank_code,
         account_number: decryptField(row.account_number_enc),
-        // Per-transaction transaction_charge (3.5%) overrides this; it is a safety net.
-        percentage_charge: 3.5,
+        // Per-transaction transaction_charge (standard 6%) overrides this; it is a safety net.
+        percentage_charge: AGENT_CUT_PCT,
         ...(profile?.email ? { primary_contact_email: profile.email } : {}),
       };
       const sub = existing?.paystack_subaccount_code

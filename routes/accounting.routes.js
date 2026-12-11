@@ -10,6 +10,7 @@ import { hashToken, AUDIT_ACTIONS } from '../utils/securityUtils.js';
 import {
   loadFinancials, financialsFor, providerFigures, providerApiFields, manualDisburseRefusal, receiptLines,
 } from '../services/payments/accountingOverlay.js';
+import { applyCutOverrides, heldApiFields } from '../services/payments/agentCut.js';
 
 const router = express.Router();
 const DEFAULT_PROFIT_PERCENTAGE = Number(process.env.PLATFORM_PROFIT_PERCENTAGE ?? 10);
@@ -95,6 +96,7 @@ router.get('/summary', authenticateSuperadmin, async (req, res) => {
       .order('paid_at', { ascending: false });
 
     if (error) throw error;
+    await applyCutOverrides(payments);   // pay-in-bits / Lipa Mdogo: 6% + transfer cost
 
     // Paystack / Safaricom rows use their frozen snapshot; legacy rows are untouched.
     const finMap = await loadFinancials((payments ?? []).map(p => p.id));
@@ -165,6 +167,7 @@ router.get('/transactions', authenticateSuperadmin, async (req, res) => {
 
     const { data: payments, error, count } = await query;
     if (error) throw error;
+    await applyCutOverrides(payments);
 
     // Fetch client profiles separately
     const userIds = [...new Set((payments || []).map(p => p.user_id).filter(Boolean))];
@@ -193,6 +196,7 @@ router.get('/transactions', authenticateSuperadmin, async (req, res) => {
 
       return {
         ...(pf ? providerApiFields(pf) : {}),
+        ...heldApiFields(p),
         id: p.id,
         packageId: p.package_id,
         packageName: p.package?.name ?? '—',
@@ -518,6 +522,7 @@ router.get('/export', authenticateSuperadmin, async (req, res) => {
       .order('paid_at', { ascending: false });
 
     if (error) throw error;
+    await applyCutOverrides(payments);
 
     const userIds = [...new Set((payments || []).map(p => p.user_id).filter(Boolean))];
     let clientMap = new Map();

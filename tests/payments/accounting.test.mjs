@@ -1,6 +1,7 @@
 // Phase 4: provider-aware accounting.
-// Paystack / Safaricom rows must show their frozen snapshot (3.5% commission and
-// fees), and must never be disbursed by hand. Legacy (PesaPal, pre-cutover M-Pesa)
+// Paystack / Safaricom rows must show their frozen snapshot (old 3.5% snapshots:
+// fees deducted from the agency; current 6% snapshots: fees are Umrah Market's),
+// and must never be disbursed by hand. Legacy (PesaPal, pre-cutover M-Pesa)
 // rows must come out exactly as before: same figures, same keys.
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
@@ -9,6 +10,7 @@ import { db, resetAll, appModule, call, routeHandler, AGENT_ID } from '../pesapa
 const superadmin = (await appModule('routes/superadmin_routes.js')).default;
 const adminAccounting = (await appModule('routes/accounting.routes.js')).default;
 const agentAccounting = (await appModule('routes/agent_accounting_route.js')).default;
+const overlay = await appModule('services/payments/accountingOverlay.js');
 
 const OTHER_AGENT = '99999999-2222-4333-8444-555555555555';
 const near = (actual, expected, msg) => assert.ok(Math.abs(actual - expected) < 1e-6, `${msg}: ${actual} ≠ ${expected}`);
@@ -214,4 +216,56 @@ test('any other payment_financials error fails loudly instead of showing legacy 
   const dis = await call(routeHandler(superadmin, 'post', '/accounting/transactions/:id/disburse'), { params: { id: 'X1' }, superadmin: { id: 42 } });
   assert.equal(dis.statusCode, 500);
   assert.equal(db.table('payments').find((p) => p.id === 'X1').disbursed_by, 'auto:paystack-split');
+});
+
+// ── Standard 6% stamped on the payment (PesaPal, pay in bits, Lipa Mdogo) ──
+test('payments stamped agent_cut_pct = 6 use 6%, not the package %; the transfer cost is Umrah Market\'s', async () => {
+  // pkg-A is set to 15%: the stamp must win. Legacy rows stay as they were.
+  db.table('payments').push({
+    id: 'H1', user_id: 'client-1', package_id: 'pkg-A', method: 'PAYSTACK', status: 'SUCCESS', amount_kes: 150000,
+    fx_rate_used: 130, paid_at: '2026-05-01T00:00:00Z', disbursed: false, agent_cut_pct: 6, deposit_plan_id: 'plan-1',
+  });
+  const list = routeHandler(superadmin, 'get', '/accounting/transactions');
+  let row = (await call(list, {})).body.data.find((r) => r.id === 'H1');
+  assert.deepEqual(pick(row), { amount: 150000, percentage: 6, profit: 9000, agentShare: 141000, disbursed: false });
+  assert.equal(row.heldByUmrahMarket, true);
+  assert.equal(row.payoutFeeKes, null);
+
+  const disburse = routeHandler(superadmin, 'post', '/accounting/transactions/:id/disburse');
+  const bad = await call(disburse, { params: { id: 'H1' }, body: { transferFeeKes: -5 }, superadmin: { id: 42 } });
+  assert.equal(bad.statusCode, 422);
+  const ok = await call(disburse, { params: { id: 'H1' }, body: { transferFeeKes: 105 }, superadmin: { id: 42 } });
+  assert.equal(ok.statusCode, 200);
+  assert.equal(ok.body.data.agentShare, 141000, 'the agent always gets price − 6%');
+  assert.equal(db.table('payments').find((p) => p.id === 'H1').payout_fee_kes, 105, 'recorded for the books');
+
+  row = (await call(list, {})).body.data.find((r) => r.id === 'H1');
+  assert.equal(row.agentShare, 141000);
+  assert.equal(row.payoutFeeKes, 105);
+
+  const agentRow = (await call(routeHandler(agentAccounting, 'get', '/transactions'), { userId: AGENT_ID })).body.data.find((r) => r.id === 'H1');
+  assert.equal(agentRow.platformFee, 9000);
+  assert.equal(agentRow.agentShare, 141000);
+  assert.equal(agentRow.commissionRatePct, 6);
+  assert.equal(agentRow.payoutFeeKes, undefined, 'Umrah Market\'s transfer cost is not shown to agents');
+
+  // A legacy payment ignores a transfer cost: its figures never change.
+  const legacy = await call(disburse, { params: { id: 'P1' }, body: { transferFeeKes: 500 }, superadmin: { id: 42 } });
+  assert.equal(legacy.body.data.agentShare, 255000);
+  assert.equal(db.table('payments').find((p) => p.id === 'P1').payout_fee_kes, undefined);
+});
+
+test('receipts: 6% snapshots list no fee deductions for the agency; old 3.5% snapshots still do', () => {
+  const base = { currency: 'KES', settlement_status: 'SETTLED', processing_fee: 3890, disbursement_fee: 0, collection_fee: 0 };
+  const now = overlay.providerFigures({ ...base, provider: 'paystack', gross_amount: 263900, commission_rate_pct: 6, commission_amount: 15834,
+    processing_fee_bearer: 'umrahmarket', total_deductions: 15834, expected_settlement: 248066, actual_settlement: 248066 }, {});
+  const lines = overlay.receiptLines(now);
+  assert.equal(now.feesBorneBy, 'umrahmarket');
+  assert.deepEqual(lines.map((l) => l.value), [263900, 15834, 248066]);
+  assert.match(lines[1].label, /Standard deduction \(6%, includes all transaction costs\)/);
+  assert.equal(overlay.providerApiFields(now).feesBorneBy, 'umrahmarket');
+
+  const old = overlay.providerFigures({ ...base, provider: 'paystack', gross_amount: 263900, commission_rate_pct: 3.5, commission_amount: 9236.5,
+    processing_fee_bearer: 'agency', total_deductions: 13126.5, expected_settlement: 250773.5, actual_settlement: 250773.5 }, {});
+  assert.deepEqual(overlay.receiptLines(old).map((l) => l.value), [263900, 9236.5, 3890, 250773.5]);
 });

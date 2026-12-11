@@ -29,7 +29,7 @@ export function isValidPackageId(id) {
 /**
  * @returns {{ pkg, travelers, totalTravelers, priceUSD, sellRate, amountKes, amountUsd, currency }}
  */
-export async function prepareBookingCheckout({ user, packageId, currency: rawCurrency = 'KES', travelers: rawTravelers, allowedCurrencies = ['KES', 'USD'] }) {
+export async function prepareBookingCheckout({ user, packageId, currency: rawCurrency = 'KES', travelers: rawTravelers, allowedCurrencies = ['KES', 'USD'], skipPassportCheck = false }) {
   const userId = user?.id;
   if (!userId) throw new CheckoutError(401, 'Unauthorised');
   if (!packageId) throw new CheckoutError(400, 'packageId is required');
@@ -83,6 +83,10 @@ export async function prepareBookingCheckout({ user, packageId, currency: rawCur
   if (existingBooking) {
     throw new CheckoutError(400, 'You have already booked this package. You cannot book the same package twice.');
   }
+
+  // Deposit-plan transfers move money already held to a new package; passports
+  // for that package are collected before the trip, not before the transfer.
+  if (skipPassportCheck) return { pkg, travelers, totalTravelers, priceUSD, sellRate, amountKes, amountUsd, currency };
 
   const travelerIndices = Array.from({ length: totalTravelers }, (_, i) => i);
   const { data: passportRows, error: passportErr } = await supabaseAdmin

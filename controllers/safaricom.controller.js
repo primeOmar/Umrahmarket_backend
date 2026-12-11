@@ -8,9 +8,10 @@
 //   POST /api/payments/safaricom/payout/result  (public) B2B/B2C ResultURL
 //   POST /api/payments/safaricom/payout/timeout (public) B2B/B2C QueueTimeOutURL
 //
-// Money: the customer pays package price + collection fee (D3); UmrahMarket keeps
-// 3.5% of the package price; the agency receives the rest minus the B2B/B2C fee,
-// paid automatically (§10). Separate from the legacy /api/payments/mpesa flow,
+// Money: the customer pays the package price + the M-Pesa transaction fee (from
+// the collection tariff) on top. The standard 6% is deducted from the price; the
+// agency receives exactly price − 6%, paid automatically (§10). The B2B/B2C
+// payout cost is Umrah Market's, out of the 6%. Separate from the legacy /api/payments/mpesa flow,
 // which is left untouched.
 import { supabaseAdmin } from '../config/supabase.js';
 import { stkPush, stkQuery } from '../services/Mpesaservice.js';
@@ -27,6 +28,7 @@ import {
   approvePayout, cancelPayout, payoutConfig,
 } from '../services/payments/payouts.service.js';
 import { missingPayoutEnv } from '../services/payments/daraja.disbursement.js';
+import { invalidateTariffCache } from '../services/payments/mpesaTariffs.js';
 
 const MPESA_PHONE_RE = /^254[17]\d{8}$/;
 const SAFARICOM_IPS = new Set([
@@ -166,7 +168,7 @@ export const initiate = async (req, res) => {
       provider: 'safaricom',
       status: 'PENDING',
       amount_kes: amountKes,                  // package price (what the agency sold)
-      collection_fee_kes: fees.collectionFee, // paid on top by the customer
+      collection_fee_kes: fees.collectionFee, // M-Pesa fee, paid on top by the customer
       amount_usd: amountUsd,
       fx_rate_used: sellRate,
       currency: 'KES',
@@ -367,6 +369,7 @@ export const adminAddTariff = async (req, res) => {
   const { error } = await supabaseAdmin.from('provider_tariffs').insert(row);
   if (error) return res.status(500).json({ success: false, message: 'Failed to save tariff' });
   await audit(req, 'SAFARICOM_TARIFF_ADDED', version, `${kind} ${min}-${max}: ${fee}`);
+  invalidateTariffCache();   // pay-in-bits M-Pesa fees use the new band at once
   return res.json({ success: true, data: row });
 };
 

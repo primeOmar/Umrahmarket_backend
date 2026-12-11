@@ -52,6 +52,8 @@ export function createFakeSupabase() {
         case 'in':  return val.includes(v);
         case 'gte': return v != null && v >= val;
         case 'lte': return v != null && v <= val;
+        case 'lt':  return v != null && v < val;
+        case 'isnull': return v === null || v === undefined;
         case 'notnull': return v !== null && v !== undefined;
         default: throw new Error(`fakeSupabase: unsupported filter ${op}`);
       }
@@ -78,6 +80,11 @@ export function createFakeSupabase() {
     in(col, val)  { this.filters.push({ op: 'in', col, val }); return this; }
     gte(col, val) { this.filters.push({ op: 'gte', col, val }); return this; }
     lte(col, val) { this.filters.push({ op: 'lte', col, val }); return this; }
+    lt(col, val)  { this.filters.push({ op: 'lt', col, val }); return this; }
+    is(col, val) {
+      if (val === null) { this.filters.push({ op: 'isnull', col }); return this; }
+      throw new Error(`fakeSupabase: unsupported is(${col}, ${val})`);
+    }
     not(col, op, val) {
       if (op === 'is' && val === null) { this.filters.push({ op: 'notnull', col }); return this; }
       throw new Error(`fakeSupabase: unsupported not(${col}, ${op})`);

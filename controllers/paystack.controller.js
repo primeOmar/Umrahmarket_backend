@@ -5,9 +5,11 @@
 //   POST /api/payments/paystack/verify      (JWT): customer-side confirmation (polling)
 //   POST /api/payments/paystack/webhook     (public, HMAC-signed): Paystack's notification
 //
-// Money model (D5): UmrahMarket takes 3.5% of the package price as the split's
-// transaction_charge; the agency subaccount receives the rest and bears Paystack's
-// fee (bearer: 'subaccount'). KES and USD. Figures are frozen in payment_financials.
+// Money model: the standard 6% of the package price is the split's
+// transaction_charge and Paystack's fee comes out of it (bearer: 'account'), so the
+// agency subaccount receives exactly price − 6%. International cards pay +1.3% on
+// top (the pilgrim chooses before paying; card-only checkout), which goes to
+// Umrah Market's side too. KES and USD. Figures are frozen in payment_financials.
 //
 // Independent of PesaPal: separate routes, method 'PAYSTACK', provider 'paystack'.
 import crypto from 'crypto';
@@ -16,7 +18,7 @@ import { createBookingMessage } from './messagesController.js';
 import { sendBookingReceiptEmail } from '../services/bookingReceipt.service.js';
 import { prepareBookingCheckout, CheckoutError } from '../services/payments/bookingCheckout.js';
 import { checkoutOptions } from '../services/payments/providers.registry.js';
-import { paystackSplitParams, paystackFinancials, toFinancialsRow } from '../services/payments/financials.js';
+import { paystackSplitParams, paystackFinancials, toFinancialsRow, CARD_REGIONS, NEW_MODEL_COMMISSION_PCT } from '../services/payments/financials.js';
 import {
   initializeTransaction, verifyTransaction, isValidWebhookSignature,
   createSubaccount, updateSubaccount, fetchSubaccount, listBanks,
@@ -26,10 +28,12 @@ import {
 } from '../services/payments/exactlyOnce.js';
 
 const PAYMENT_SELECT =
-  'id, user_id, package_id, amount_kes, amount_usd, currency, status, travelers, traveler_count, paystack_reference, provider';
+  'id, user_id, package_id, amount_kes, amount_usd, currency, status, travelers, traveler_count, paystack_reference, provider, card_region, card_surcharge';
 
 const toMinor = (major) => Math.round(Number(major) * 100);
 const packagePriceOf = (p) => (p.currency === 'USD' ? Number(p.amount_usd) : Number(p.amount_kes));
+/** What the pilgrim was asked to pay: price + international card surcharge (if any). */
+const chargedOf = (p) => toMinor(packagePriceOf(p)) + toMinor(p.card_surcharge || 0);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Core: apply a Paystack transaction result to our payment, exactly once.
@@ -56,7 +60,7 @@ export async function applyPaystackResult(payment, tx) {
   };
   if (tx.reference !== payment.paystack_reference) return fail('Paystack: reference mismatch', 'Payment reference mismatch. Contact support.');
   if (String(tx.currency || '').toUpperCase() !== currency) return fail('Paystack: currency mismatch', 'Currency mismatch. Contact support.');
-  if (Number(tx.amount) !== toMinor(packagePriceOf(payment))) return fail('Paystack: amount mismatch', 'Amount mismatch. Contact support.');
+  if (Number(tx.amount) !== chargedOf(payment)) return fail('Paystack: amount mismatch', 'Amount mismatch. Contact support.');
 
   // The split pays the agency directly (Paystack → subaccount), so UmrahMarket owes
   // nothing further: mark it disbursed in the same atomic update. This keeps it out
@@ -85,9 +89,12 @@ export async function applyPaystackResult(payment, tx) {
     confirmed_at: new Date().toISOString(),
   }, BOOKING_SELECT_FULL);
 
-  // Frozen financial snapshot: actual Paystack fee, 3.5% commission. Never fails the booking.
+  // Frozen financial snapshot: standard 6%, actual Paystack fee (Umrah Market's cost).
+  // Never fails the booking.
   try {
-    const fin = paystackFinancials({ packagePrice: packagePriceOf(payment), currency, paystackFeeMinor: tx.fees });
+    const fin = paystackFinancials({
+      packagePrice: packagePriceOf(payment), currency, paystackFeeMinor: tx.fees, cardRegion: payment.card_region,
+    });
     await supabaseAdmin.from('payment_financials').upsert(
       {
         ...toFinancialsRow(payment.id, 'paystack', fin),
@@ -126,7 +133,8 @@ export async function applyPaystackResult(payment, tx) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// POST /api/payments/paystack/initialize   Body: { packageId, currency, travelers }
+// POST /api/payments/paystack/initialize   Body: { packageId, currency, travelers, cardRegion }
+//   cardRegion: 'local' (default) | 'international' (+1.3%, card only)
 // ─────────────────────────────────────────────────────────────────────────────
 export const initialize = async (req, res) => {
   try {
@@ -173,14 +181,20 @@ export const initialize = async (req, res) => {
       });
     }
 
+    const rawRegion = req.body?.cardRegion;
+    if (rawRegion != null && !CARD_REGIONS.includes(rawRegion)) {
+      return res.status(400).json({ success: false, message: 'cardRegion must be local or international' });
+    }
+    const cardRegion = rawRegion || 'local';
     const packagePrice = currency === 'USD' ? amountUsd : amountKes;
-    const split = paystackSplitParams({ packagePrice, currency });
+    const split = paystackSplitParams({ packagePrice, currency, cardRegion });
+    const cardSurcharge = split.surchargeMinor / 100;
 
     // Resume a PENDING attempt (< 10 min, same travellers + currency) instead of a new one.
     const tenMinAgo = new Date(Date.now() - 10 * 60_000).toISOString();
     const { data: existing } = await supabaseAdmin
       .from('payments')
-      .select('id, paystack_reference, paystack_access_code, travelers, currency')
+      .select('id, paystack_reference, paystack_access_code, travelers, currency, card_region')
       .eq('user_id', userId)
       .eq('package_id', packageId)
       .eq('provider', 'paystack')
@@ -190,7 +204,8 @@ export const initialize = async (req, res) => {
       .order('created_at', { ascending: false })
       .limit(1);
     const resume = existing?.[0];
-    if (resume?.paystack_access_code && JSON.stringify(resume.travelers) === JSON.stringify(travelers)) {
+    if (resume?.paystack_access_code && JSON.stringify(resume.travelers) === JSON.stringify(travelers)
+      && (resume.card_region || 'local') === cardRegion) {
       return res.json({
         success: true, resumed: true,
         authorizationUrl: `https://checkout.paystack.com/${resume.paystack_access_code}`,
@@ -210,7 +225,8 @@ export const initialize = async (req, res) => {
         subaccount: account.paystack_subaccount_code,
         transaction_charge: split.transaction_charge,
         bearer: split.bearer,
-        metadata: { purpose: 'booking', package_id: packageId, user_id: userId, traveler_count: totalTravelers },
+        ...(cardRegion === 'international' ? { channels: ['card'] } : {}),
+        metadata: { purpose: 'booking', package_id: packageId, user_id: userId, traveler_count: totalTravelers, card_region: cardRegion },
       });
     } catch (psErr) {
       return res.status(502).json({ success: false, message: `Payment initiation failed: ${psErr.message}` });
@@ -234,6 +250,8 @@ export const initialize = async (req, res) => {
       phone: req.user?.phone || 'N/A',
       paystack_reference: reference,
       paystack_access_code: tx.access_code,
+      card_region: cardRegion,
+      card_surcharge: cardSurcharge,   // in the payment currency; 0 for local
     });
     if (insertErr) {
       return res.status(500).json({ success: false, message: 'Payment initiated but could not be recorded. Contact support.' });
@@ -306,6 +324,12 @@ export const webhook = async (req, res) => {
   }
 
   try {
+    // Package deposit plans (UMD-… references) have their own ledger.
+    if (event?.event === 'charge.success' && /^UMD-/.test(String(event.data?.reference || ''))) {
+      const { settleDepositByReference } = await import('../services/payments/depositPlans.service.js');
+      await settleDepositByReference(event.data.reference);
+      return res.status(200).json({ success: true });
+    }
     if (event?.event === 'charge.success' && event.data?.reference) {
       const { data: payment } = await supabaseAdmin
         .from('payments')
@@ -410,8 +434,8 @@ export const adminUpsertSubaccount = async (req, res) => {
         business_name: businessName,
         settlement_bank: settlementBank,
         account_number: accountNumber,
-        // Per-transaction transaction_charge (3.5%) overrides this; it is a safety net.
-        percentage_charge: 3.5,
+        // Per-transaction transaction_charge (standard 6%) overrides this; it is a safety net.
+        percentage_charge: NEW_MODEL_COMMISSION_PCT,
         ...(contactEmail ? { primary_contact_email: contactEmail } : {}),
       };
       const sub = existing?.paystack_subaccount_code

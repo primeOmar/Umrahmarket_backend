@@ -15,6 +15,7 @@ import axios from 'axios';
 import { supabaseAdmin } from '../config/supabase.js';
 import logger from '../config/logger.js';
 import { stkPush, stkQuery } from '../services/Mpesaservice.js';
+import { AGENT_CUT_PCT } from '../services/payments/agentCut.js';
 import { getPesapalToken, getIpnId, queryTransaction } from './Cardcontroller.js';
 import { createBookingMessage } from './messagesController.js';
 import { sendBookingReceiptEmail } from '../services/bookingReceipt.service.js';
@@ -807,6 +808,12 @@ export const redeem = async (req, res) => {
     }
 
     // ── Post-booking side effects (booking is already committed) ──────────
+    // Standard 6% for money Umrah Market holds for the agency (same as pay in bits).
+    {
+      const { error: cutErr } = await supabaseAdmin.from('payments')
+        .update({ agent_cut_pct: AGENT_CUT_PCT }).eq('id', result.payment_id).is('agent_cut_pct', null);
+      if (cutErr) logger.error('[savings] could not stamp the 6% agent deduction', { paymentId: result.payment_id, error: cutErr.message });
+    }
     await copyPassportToBooking({ userId, packageId, bookingId: result.booking_id, passport, travelDate });
 
     const agentName = pkg.agent_name || 'Travel Agency';

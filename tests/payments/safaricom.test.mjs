@@ -1,4 +1,6 @@
-// Safaricom new model (Phase 3): collection with customer-paid fee + automatic payouts. Fully mocked.
+// Safaricom (Phase 3), standard 6%: the pilgrim pays the price + the M-Pesa
+// transaction fee on top; the agency receives price − 6%; the payout cost is
+// Umrah Market's. Fully mocked.
 // Tariff values are TEST FIXTURES, not real Safaricom charges.
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
@@ -21,10 +23,10 @@ const registry = await appModule('services/payments/providers.registry.js');
 
 const PHONE = '254712345678';
 const PRICE = 131950;     // 1,000 USD × 131.95
-const FEE = 108;          // test collection fee
-const COMMISSION = 4618;  // 3.5% of 131,950 = 4,618.25 → nearest shilling
-const B2B_FEE = 50;
-const SETTLEMENT = PRICE - COMMISSION - B2B_FEE;   // 127,282
+const FEE = 108;          // test M-Pesa transaction fee, paid by the pilgrim on top
+const COMMISSION = 7917;  // 6% of 131,950 = 7,917
+const B2B_FEE = 50;       // recorded as Umrah Market's cost, not deducted
+const SETTLEMENT = PRICE - COMMISSION;   // 124,033
 
 function setup({ enabled = true, tariffs = true, account = 'PAYBILL', price = 1000 } = {}) {
   resetAll();
@@ -70,7 +72,7 @@ async function paidBooking(opts) {
 beforeEach(() => setup());
 
 // ── Collection ──────────────────────────────────────────────────────────────
-test('quote shows package price + M-Pesa fee on top (D3)', async () => {
+test('quote: package price + M-Pesa transaction fee on top', async () => {
   const res = await call(sc.quote, { user: USER, body: { packageId: PKG_ID } });
   assert.deepEqual(
     { p: res.body.packagePrice, f: res.body.collectionFee, t: res.body.total, o: res.body.overLimit },
@@ -100,7 +102,7 @@ test('initiate refuses: provider disabled, fees not configured, over the M-Pesa 
   assert.equal((await initiate()).body.code, 'PROVIDER_UNAVAILABLE');
 
   setup({ tariffs: false });
-  assert.equal((await initiate()).body.code, 'MPESA_FEES_NOT_CONFIGURED');
+  assert.equal((await initiate()).body.code, 'MPESA_FEES_NOT_CONFIGURED', 'never guesses the fee');
 
   setup({ price: 2000 });   // KES 263,900 + fee > KES 250,000 per-transaction limit
   const over = await initiate();
@@ -120,7 +122,7 @@ test('initiate resumes a recent pending push instead of sending another', async 
   assert.equal(mpesa.pushes.length, 1);
 });
 
-test('callback success: booking at package price, frozen 3.5% financials, payout queued with no hold', async () => {
+test('callback success: booking at package price, frozen 6% financials, payout queued with no hold', async () => {
   const id = await paidBooking();
   const p = payment();
   assert.equal(p.status, 'SUCCESS');
@@ -134,8 +136,10 @@ test('callback success: booking at package price, frozen 3.5% financials, payout
   assert.equal(fin.provider, 'safaricom');
   assert.equal(fin.gross_amount, PRICE);
   assert.equal(fin.commission_amount, COMMISSION);
-  assert.equal(fin.collection_fee, FEE);
-  assert.equal(fin.disbursement_fee, B2B_FEE);
+  assert.equal(fin.collection_fee, FEE);               // paid by the pilgrim, not deducted
+  assert.equal(fin.disbursement_fee, B2B_FEE);          // Umrah Market's cost
+  assert.equal(fin.processing_fee_bearer, 'umrahmarket');
+  assert.equal(fin.total_deductions, COMMISSION);
   assert.equal(fin.expected_settlement, SETTLEMENT);
   assert.equal(fin.settlement_status, 'QUEUED');
 
@@ -288,7 +292,7 @@ test('phone accounts are paid by B2C', async () => {
   assert.match(sent.url, /\/mpesa\/b2c\/v3\/paymentrequest$/);
   assert.equal(sent.body.CommandID, 'BusinessPayment');
   assert.equal(sent.body.PartyB, '254700000999');
-  assert.equal(sent.body.Amount, PRICE - COMMISSION - 30);
+  assert.equal(sent.body.Amount, PRICE - COMMISSION);   // B2C fee (30) is Umrah Market's cost
 });
 
 test('no verified payout account → payout waits in ADMIN_REVIEW', async () => {

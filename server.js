@@ -21,6 +21,8 @@ import paystackRoutes, { paystackAdminRouter } from './routes/paystack.routes.js
 import safaricomRoutes, { safaricomAdminRouter } from './routes/safaricom.routes.js';
 import agentPayoutDetailsRoutes, { payoutDetailsAdminRouter } from './routes/agentPayoutDetails.routes.js';
 import { startSafaricomPayoutJob } from './jobs/safaricomPayout.job.js';
+import depositPlansRoutes, { depositPlansAdminRouter, depositPlanMpesaCallback } from './routes/depositPlans.routes.js';
+import { startDepositPlansJob } from './jobs/depositPlans.job.js';
 import accountingRoutes from './routes/agent_accounting_route.js';
 import bookingsRouter from './routes/bookings.routes.js';
 import passportRoutes from './routes/passport.routes.js';
@@ -122,6 +124,7 @@ const CORS_EXEMPT_PATHS = [
   '/api/payments/card/ipn',
   '/api/payments/mpesa/callback',
   '/api/savings/mpesa/callback',
+  '/api/deposit-plans/mpesa/callback',
   '/api/payments/paystack/webhook',
   '/api/payments/safaricom/callback',
   '/api/payments/safaricom/payout/result',
@@ -253,6 +256,9 @@ app.use('/api/passport', passportRoutes);
 app.use('/api/onboarding', onboardingRoutes);
 app.use('/api/agent-documents', agentDocumentsRoutes);
 app.use('/api/agent-payout-details', agentPayoutDetailsRoutes);
+// Public Daraja STK result for deposit plans: must come before the authed router.
+app.post('/api/deposit-plans/mpesa/callback', depositPlanMpesaCallback);
+app.use('/api/deposit-plans', depositPlansRoutes);
 app.use('/api/agents', agentsRoutes);
 app.use('/api/agents', agentProfileRoutes);
 app.use('/api/profiles', profilesRoutes);
@@ -262,6 +268,7 @@ app.use('/api/superadmin/payments/paystack', authenticateSuperadmin, paystackAdm
 app.use('/api/superadmin/payments/safaricom', authenticateSuperadmin, safaricomAdminRouter);
 app.use('/api/superadmin/payments/providers', authenticateSuperadmin, providersAdminRouter);
 app.use('/api/superadmin/payout-details', authenticateSuperadmin, payoutDetailsAdminRouter);
+app.use('/api/superadmin/deposit-plans', authenticateSuperadmin, depositPlansAdminRouter);
 app.use('/api/superadmin', superadminRoutes);
 app.use('/api/savings', savingsRoutes);
 app.use('/api/resources', resourcesRoutes);
@@ -415,6 +422,7 @@ const server = app.listen(PORT, '0.0.0.0', async () => {
   startAgentPackageReminderJob();
   startSavingsReconcileJob();
   startSafaricomPayoutJob();   // no-op unless SAFARICOM_AUTO_PAYOUTS_ENABLED=true
+  startDepositPlansJob();      // deposit-plan reconcile (5 min) + overdue/reminders (daily 09:00 EAT)
 
   logger.info('✅ Server is ready', {
     port: PORT,

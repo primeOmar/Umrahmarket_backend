@@ -8,6 +8,7 @@ import { supabaseAdmin as supabase } from '../config/supabase.js';
 import { requireAuth } from '../middleware/auth.middleware.js';
 import { getUsdKesRate, kesToUsd } from '../services/currency.service.js';
 import { loadFinancials, providerFigures, providerApiFields } from '../services/payments/accountingOverlay.js';
+import { applyCutOverrides, heldApiFields } from '../services/payments/agentCut.js';
 
 const router = express.Router();
 const DEFAULT_PROFIT_PERCENTAGE = Number(process.env.PLATFORM_PROFIT_PERCENTAGE ?? 10);
@@ -39,6 +40,7 @@ router.get('/summary', requireAuth, async (req, res) => {
       .eq('packages.created_by', agentId);
 
     if (error) throw error;
+    await applyCutOverrides(payments);   // pay-in-bits / Lipa Mdogo: 6% + transfer cost
 
     const needsFallback = (payments ?? []).some(p => !p.fx_rate_used);
     const fallbackRate = needsFallback ? await resolveFallbackRate() : null;
@@ -109,6 +111,7 @@ router.get('/transactions', requireAuth, async (req, res) => {
 
     const { data: payments, error } = await query;
     if (error) throw error;
+    await applyCutOverrides(payments);
 
     const needsFallback = (payments ?? []).some(p => !p.fx_rate_used);
     const fallbackRate = needsFallback ? await resolveFallbackRate() : null;
@@ -179,6 +182,8 @@ router.get('/transactions', requireAuth, async (req, res) => {
         paidAt: p.paid_at,
         disbursed: !!p.disbursed,
         disbursedAt: p.disbursed_at ?? null,
+        ...(({ payoutFeeKes, ...held }) => held)(heldApiFields(p)),   // transfer cost is Umrah Market's, not shown to agents
+        ...(p.agent_cut_pct != null ? { commissionRatePct: p.agent_cut_pct } : {}),
       };
     });
 
