@@ -14,6 +14,7 @@ import {
   loadFinancials, financialsFor, providerFigures, providerApiFields, manualDisburseRefusal, receiptLines,
 } from '../services/payments/accountingOverlay.js';
 import { applyCutOverrides, heldApiFields } from '../services/payments/agentCut.js';
+import { suspendPackage, liftSuspension, requestMoreChanges, SuspensionError } from '../services/packageSuspension.service.js';
 import blogRouter from './blog.routes.js';
 import taskRouter from './task.routes.js';
 import whatsappAdminRouter from './whatsappRoutes.js';
@@ -1996,13 +1997,15 @@ router.delete('/documents/:agentId', authenticateSuperadmin, async (req, res) =>
 
 router.get('/packages', authenticateSuperadmin, async (req, res) => {
   try {
-    const { data: packages, error } = await supabase
-      .from('packages')
-      .select(`
-        id, name, type, price, created_at, created_by,
-        agent:profiles!packages_created_by_fkey (first_name, last_name, email)
-      `)
-      .order('created_at', { ascending: false });
+    const BASE = `id, name, type, price, status, created_at, created_by,
+        agent:profiles!packages_created_by_fkey (first_name, last_name, email)`;
+    const SUSP = ', suspension_reason, suspended_at, suspension_changes_at, suspension_seen_at';
+    let { data: packages, error } = await supabase
+      .from('packages').select(BASE + SUSP).order('created_at', { ascending: false });
+    // Before sql/2026-12-12_package_suspension.sql is run: list without suspension fields.
+    if (error && (error.code === '42703' || /suspen/i.test(error.message || ''))) {
+      ({ data: packages, error } = await supabase.from('packages').select(BASE).order('created_at', { ascending: false }));
+    }
 
     if (error) throw error;
 
@@ -2014,13 +2017,74 @@ router.get('/packages', authenticateSuperadmin, async (req, res) => {
       createdAt:     pkg.created_at,
       agentId:       pkg.created_by,
       agentName:     pkg.agent ? `${pkg.agent.first_name || ''} ${pkg.agent.last_name || ''}`.trim() : 'Unknown',
+      agentEmail:    pkg.agent?.email || null,
       bookingCount:  0,
+      status:        pkg.status || null,
+      suspended:     pkg.status === 'Suspended',
+      suspensionReason:    pkg.suspension_reason ?? null,
+      suspendedAt:         pkg.suspended_at ?? null,
+      agentSawSuspension:  pkg.suspension_seen_at ? true : false,
+      agentUpdatedAt:      pkg.suspension_changes_at ?? null,   // agent edited it since: ready for review
     }));
 
     res.json({ success: true, data: normalized });
   } catch (err) {
     
     res.status(500).json({ success: false, message: 'Failed to fetch packages' });
+  }
+});
+
+// Full package row so a superadmin can review an agent's edits before
+// accepting, including suspended packages the public page hides.
+router.get('/packages/:packageId', authenticateSuperadmin, async (req, res) => {
+  try {
+    const { data, error } = await supabase.from('packages').select('*').eq('id', req.params.packageId).maybeSingle();
+    if (error) throw error;
+    if (!data) return res.status(404).json({ success: false, message: 'Package not found' });
+    res.json({ success: true, data });
+  } catch (err) {
+    res.status(500).json({ success: false, message: 'Failed to load package' });
+  }
+});
+
+// Suspend: hidden from pilgrims and not bookable until lifted; the agent is
+// emailed the reason and sees it when they next log in.
+router.post('/packages/:packageId/suspend', authenticateSuperadmin, async (req, res) => {
+  try {
+    const out = await suspendPackage({ packageId: req.params.packageId, reason: req.body?.reason, superadminId: req.superadmin.id });
+    await logAuditAction(req.superadmin.id, 'SUSPEND_PACKAGE', 'package', req.params.packageId, out.package.suspension_reason, 'success', '', req);
+    res.json({
+      success: true,
+      message: out.emailed ? 'Package suspended. The agent has been emailed.' : 'Package suspended. The email to the agent could not be sent; they will still see it when they log in.',
+      data: { id: out.package.id, status: out.package.status, emailed: out.emailed },
+    });
+  } catch (err) {
+    if (err instanceof SuspensionError) return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+    res.status(500).json({ success: false, message: 'Failed to suspend package' });
+  }
+});
+
+// The agent's edits are not enough yet: new reason → agent emailed + pop-up again.
+router.post('/packages/:packageId/request-changes', authenticateSuperadmin, async (req, res) => {
+  try {
+    const out = await requestMoreChanges({ packageId: req.params.packageId, reason: req.body?.reason, superadminId: req.superadmin.id });
+    await logAuditAction(req.superadmin.id, 'PACKAGE_CHANGES_REQUESTED', 'package', req.params.packageId, out.package.suspension_reason, 'success', '', req);
+    res.json({ success: true, message: 'Sent to the agent. The package stays suspended.', data: { id: out.package.id, emailed: out.emailed } });
+  } catch (err) {
+    if (err instanceof SuspensionError) return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+    res.status(500).json({ success: false, message: 'Failed to send the request' });
+  }
+});
+
+// Accept the agent's changes / lift the suspension: the package goes live again.
+router.post('/packages/:packageId/unsuspend', authenticateSuperadmin, async (req, res) => {
+  try {
+    const out = await liftSuspension({ packageId: req.params.packageId });
+    await logAuditAction(req.superadmin.id, 'UNSUSPEND_PACKAGE', 'package', req.params.packageId, `restored to ${out.status}`, 'success', '', req);
+    res.json({ success: true, message: `Suspension lifted. The package is ${out.status} again.`, data: { id: out.package.id, status: out.status, emailed: out.emailed } });
+  } catch (err) {
+    if (err instanceof SuspensionError) return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+    res.status(500).json({ success: false, message: 'Failed to lift the suspension' });
   }
 });
 

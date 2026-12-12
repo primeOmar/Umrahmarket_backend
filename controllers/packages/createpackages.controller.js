@@ -3,6 +3,7 @@ import { deleteImagesFromR2 } from '../../middleware/uploads/Uploadtocloudflare.
 import { maskContactDetails } from '../../lib/contactRedaction.js';
 import { normaliseName, ramadanPackageName, locationLabelFor } from '../../utils/packageNaming.js';
 import { ramadanInfo } from '../../utils/ramadan.js';
+import { markChangesMade } from '../../services/packageSuspension.service.js';
 
 export const handleDatabaseError = (res, error) => {
   
@@ -619,9 +620,18 @@ export const updatePackage = async (req, res) => {
       deleteImagesFromR2(removedUrls).catch(() => {});
     }
 
+    // Suspended package edited: mark it ready for review (shown in Superadmin → Packages).
+    // The package stays suspended until a superadmin lifts it.
+    const suspended = record?.status === 'Suspended';
+    if (suspended) {
+      await markChangesMade({ packageId: id, agentId: userId }).catch((e) => console.error('[packages] suspension review notice failed', e.message));
+    }
+
     return res.status(200).json({
       success: true,
-      message: `Package "${name}" has been updated successfully.`,
+      message: suspended
+        ? `Package "${name}" has been updated. It stays suspended until Umrah Market reviews and accepts your changes.`
+        : `Package "${name}" has been updated successfully.`,
       package: record,
     });
 

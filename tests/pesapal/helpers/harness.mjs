@@ -42,6 +42,8 @@ export const spies = {
   bookingMessages: [],
   receipts: [],
   savingsNotified: [],
+  emails: [],          // sendBrandedEmail calls
+  emailError: null,    // set to an Error to make sendBrandedEmail fail
   receiptResult: { success: true },
 };
 
@@ -185,6 +187,8 @@ export function resetAll() {
   spies.bookingMessages.length = 0;
   spies.receipts.length = 0;
   spies.savingsNotified.length = 0;
+  spies.emails.length = 0;
+  spies.emailError = null;
   spies.receiptResult = { success: true };
   fx.midRate = 130;
 }
@@ -264,6 +268,8 @@ mock.module(APP('services/email.service.js'), {
   namedExports: {
     sendBroadcastEmail: async () => ({}), sendPasswordResetEmail: async () => ({}),
     sendAgentBookingNotificationEmail: async () => ({}),
+    sendBrandedEmail: async (mail) => { if (spies.emailError) throw spies.emailError; spies.emails.push(mail); return {}; },
+    escapeEmailHtml: (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
   },
 });
 mock.module(APP('middleware/auth.middleware.js'), {

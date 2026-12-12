@@ -469,6 +469,9 @@ export async function startDeposit({ user, planId, amountKes, channel, phone, ca
   if (daysUntil(plan.deadline) < 0) throw new PlanError(409, 'The deadline for this plan has passed.', 'PLAN_OVERDUE');
 
   const pkg = await loadPackage(plan.package_id);
+  if (pkg?.status === 'Suspended') {
+    throw new PlanError(409, 'This package is temporarily paused by Umrah Market. You can pay again once it is back, or move your money to another package.', 'PACKAGE_SUSPENDED');
+  }
   if (!pkg || !['active', 'published', 'approved'].includes(String(pkg.status || '').toLowerCase()) || isPackageExpired(pkg)) {
     throw new PlanError(409, 'This package is no longer available. You can move your money to another package.', 'PACKAGE_UNAVAILABLE');
   }

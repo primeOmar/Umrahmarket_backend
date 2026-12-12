@@ -11,7 +11,7 @@
     "test:pesapal": "node --test --experimental-test-module-mocks \"tests/pesapal/*.test.mjs\"",
     "test:payments": "node --test --experimental-test-module-mocks \"tests/pesapal/*.test.mjs\" \"tests/payments/*.test.mjs\"",
     "test:images": "node --test --experimental-test-module-mocks \"tests/images/*.test.mjs\"",
-    "test:packages": "node --test \"tests/packages/*.test.mjs\"",
+    "test:packages": "node --test --experimental-test-module-mocks \"tests/packages/*.test.mjs\"",
     "lint": "eslint .",
     "security-check": "npm audit && snyk test",
     "test:documents": "node --test --experimental-test-module-mocks \"tests/documents/*.test.mjs\""

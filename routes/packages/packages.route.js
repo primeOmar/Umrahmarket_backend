@@ -4,6 +4,7 @@ import { getAgentPackages, getAllActivePackages, getPackageById } from '../../co
 import { createPackage, updatePackage, deletePackage } from '../../controllers/packages/createpackages.controller.js';
 import { createPackageBatch, confirmBatchPricing } from '../../controllers/packages/batchpackages.controller.js';
 import { getItinerary, saveItinerary } from '../../controllers/packages/itinerary.controller.js';
+import { getMySuspensions, acknowledgeSuspensions, reportChangesMade } from '../../controllers/packages/suspension.controller.js';
 import { verifyToken } from '../../middleware/auth.middleware.js';
 import { validatePackage } from '../../middleware/uploads/validatePackage.js';
 // GATE REMOVED: requireApprovedAgent no longer wired into the pipelines
@@ -46,6 +47,12 @@ router.post('/batch/confirm', verifyToken, confirmBatchPricing);
 
 // GET /api/packages/getagentpackages
 router.get('/getagentpackages', verifyToken, getAgentPackages);
+
+// Suspended packages (agent): login pop-up, acknowledge it, report fixes done.
+// Registered before '/:id' so 'suspensions' is never read as a package id.
+router.get('/suspensions', verifyToken, getMySuspensions);
+router.post('/suspensions/seen', verifyToken, acknowledgeSuspensions);
+router.post('/:id/suspension/changes-made', verifyToken, reportChangesMade);
 
 // GET /api/packages/:id — single package fetch, incl. price_tiers.
 // No verifyToken here: Active packages must stay reachable by guests. This

@@ -3,6 +3,9 @@ import { handleDatabaseError } from './createpackages.controller.js';
 import { activationDateFor } from '../../utils/packageActivation.js';
 import { notExpiredFilter, isPackageExpired, withExpiry } from '../../utils/packageExpiry.js';
 
+// Shown to the agent on their own packages (reason + whether they've seen it).
+const SUSPENSION_COLS = ', suspension_reason, suspended_at, suspension_seen_at, suspension_changes_at';
+
 // ─────────────────────────────────────────────────────────────────────────────
 // getAllActivePackages  GET /api/packages/all-active
 // Public route — no auth required
@@ -131,7 +134,7 @@ export const getAgentPackages = async (req, res) => {
   const createdBy = `${firstName} ${lastName}`;
 
   try {
-    const { data, error } = await supabase
+    const query = (extra) => supabase
       .from('packages')
       .select(
         `id, name, type, location, cities, city_hotels, description,
@@ -144,12 +147,16 @@ export const getAgentPackages = async (req, res) => {
          highlights, inclusions, exclusions,
          image_urls, created_by, agent_name, agent_number,
          status, batch_id, pricing_confirmed_at, created_at, updated_at`
+        + extra
       )
       // Match on agent_name + agent_number so two agents with the same full
       // name can never see each other's packages.
       .eq('agent_name',   agentName)
       .eq('agent_number', agentNumber)
       .order('created_at', { ascending: false });
+    let { data, error } = await query(SUSPENSION_COLS);
+    // Before sql/2026-12-12_package_suspension.sql is run: no suspension columns yet.
+    if (error && (error.code === '42703' || /suspen/i.test(error.message || ''))) ({ data, error } = await query(''));
 
     if (error) {
       
