@@ -44,7 +44,8 @@ export const runSavingsReconcile = async () => {
           const s = await settleMpesaTx(tx);
           if (s !== 'PENDING') settled++;
         } else if (tx.method === 'CARD') {
-          if (!tx.pesapal_order_tracking_id || age > CARD_GIVE_UP_MS) {
+          const hasCheckout = tx.pesapal_order_tracking_id || tx.metadata?.paystack_reference;
+          if (!hasCheckout || age > CARD_GIVE_UP_MS) {
             await supabaseAdmin.from('savings_transactions')
               .update({ status: 'CANCELLED', result_desc: 'Expired — card checkout not completed', updated_at: new Date().toISOString() })
               .eq('id', tx.id).eq('status', 'PENDING');

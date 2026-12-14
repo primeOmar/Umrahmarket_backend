@@ -330,6 +330,12 @@ export const webhook = async (req, res) => {
       await settleDepositByReference(event.data.reference);
       return res.status(200).json({ success: true });
     }
+    // Lipa Mdogo Mdogo savings card deposits (LMM-… references).
+    if (event?.event === 'charge.success' && /^LMM-/.test(String(event.data?.reference || ''))) {
+      const { handleSavingsPaystackEvent } = await import('./savings.controller.js');
+      await handleSavingsPaystackEvent(event.data.reference);
+      return res.status(200).json({ success: true });
+    }
     if (event?.event === 'charge.success' && event.data?.reference) {
       const { data: payment } = await supabaseAdmin
         .from('payments')

@@ -37,6 +37,11 @@ export function createFakeSupabase() {
   }
 
   function readPath(row, col) {
+    if (col.includes('->>')) {           // JSON text field, e.g. metadata->>reference
+      const [c, k] = col.split('->>');
+      const v = row[c]?.[k];
+      return v == null ? v : String(v);
+    }
     if (!col.includes('.')) return row[col];
     const [rel, field] = col.split('.');
     const key = rel === 'packages' ? 'package' : rel;

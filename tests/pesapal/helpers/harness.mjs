@@ -251,7 +251,7 @@ mock.module(APP('middleware/uploads/PassportUpload.js'), { namedExports: { uploa
 mock.module(APP('services/savings.service.js'), {
   namedExports: {
     SAVINGS: {}, FRONTEND_URL: 'https://test.invalid', EXTRA_SERVICES: [],
-    getSavingsQuote: async () => ({}), computeProgress: () => ({}), ensureSavingsAccount: async () => ({}),
+    getSavingsQuote: async () => ({}), computeProgress: () => ({}), ensureSavingsAccount: async () => ({ status: 'active' }),
     getPassportOnFile: async () => null, passportStatusView: () => ({}),
     notifyDepositCredited: async (txId) => { spies.savingsNotified.push(txId); },
     notifyRedemption: async () => {}, notifySurplusRequested: async () => {},

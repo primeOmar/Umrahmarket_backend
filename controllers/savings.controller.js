@@ -2,20 +2,32 @@
 // Lipa Mdogo Mdogo — pay-little-by-little Umrah savings.
 //
 // Money flow
-//   deposit:   create PENDING ledger row → STK push / Pesapal order →
-//              callback | IPN | status poll | reconcile job → savings_credit_deposit()
+//   deposit:   create PENDING ledger row → STK push / card checkout →
+//              callback | IPN/webhook | status poll | reconcile job → savings_credit_deposit()
 //              (credits exactly once) → receipt email + WhatsApp + in-app.
 //   redeem:    price computed server-side from the package row →
 //              savings_redeem() debits + creates payments/bookings atomically →
 //              passport copied to passport_verifications → booking message +
 //              booking receipt + savings notifications.
 //   surplus:   savings_request_surplus() sets money aside → superadmin resolves.
+//
+// Card deposits: when PAYSTACK_HOLDING_SUBACCOUNT (ACCT_…) and
+// PAYSTACK_SECRET_KEY are set, NEW card deposits go through Paystack and
+// settle in full to that holding subaccount (the same one pay-in-bits deposits
+// use). Otherwise they go through Pesapal as before. Pesapal deposits already
+// started keep settling through Pesapal either way (IPN, verify, reconcile).
+// Paystack deposits are marked metadata.provider = 'paystack' and carry their
+// reference in metadata.paystack_reference (no schema change needed).
+// Kenyan cards pay the amount; international cards pay +INTL_CARD_SURCHARGE_PCT
+// on top (told before paying); the pilgrim is credited the amount.
 
 import axios from 'axios';
 import { supabaseAdmin } from '../config/supabase.js';
 import logger from '../config/logger.js';
 import { stkPush, stkQuery } from '../services/Mpesaservice.js';
 import { AGENT_CUT_PCT } from '../services/payments/agentCut.js';
+import { INTL_CARD_SURCHARGE_PCT } from '../services/payments/agentCutPolicy.js';
+import { initializeTransaction, verifyTransaction } from '../services/payments/paystack.client.js';
 import { getPesapalToken, getIpnId, queryTransaction } from './Cardcontroller.js';
 import { createBookingMessage } from './messagesController.js';
 import { sendBookingReceiptEmail } from '../services/bookingReceipt.service.js';
@@ -87,6 +99,36 @@ function savingsPesapalCallbackUrl() {
   return process.env.SAVINGS_PESAPAL_CALLBACK_URL || `${FRONTEND_URL}/lipa-mdogo-mdogo/callback`;
 }
 
+// ── Card provider: Paystack (holding subaccount) or Pesapal ──────────────────
+const CARD_REGIONS = ['local', 'international'];
+const PAYSTACK_REF_RE = /^LMM-[A-Z0-9]{1,12}-\d{10,16}$/;
+const CARD_PENDING_GIVE_UP_MIN = 30;
+
+const holdingSubaccount = () => String(process.env.PAYSTACK_HOLDING_SUBACCOUNT || '').trim();
+
+/** Which provider NEW card deposits use: 'paystack' once the holding subaccount is set. */
+export function savingsCardProvider() {
+  const key = String(process.env.PAYSTACK_SECRET_KEY || '').trim();
+  return key && /^ACCT_\w+$/i.test(holdingSubaccount()) ? 'paystack' : 'pesapal';
+}
+
+/** Amount credited vs. charged: international cards pay the surcharge on top. */
+export function savingsCardCharge(amountKes, cardRegion = 'local') {
+  const amount = Math.round(Number(amountKes));
+  const feeKes = cardRegion === 'international' ? Math.ceil((amount * INTL_CARD_SURCHARGE_PCT) / 100) : 0;
+  return { amountKes: amount, feeKes, totalKes: amount + feeKes };
+}
+
+const isPaystackTx = (tx) => tx?.metadata?.provider === 'paystack' && !!tx?.metadata?.paystack_reference;
+
+async function findPaystackTx(reference, userId = null) {
+  let q = supabaseAdmin.from('savings_transactions').select('*')
+    .eq('metadata->>paystack_reference', reference).eq('type', 'DEPOSIT');
+  if (userId) q = q.eq('user_id', userId);
+  const { data } = await q.maybeSingle();
+  return data || null;
+}
+
 function rpcErrorCode(err) {
   const m = String(err?.message || '').match(/SAVINGS_[A-Z_]+/);
   return m ? m[0] : null;
@@ -148,6 +190,7 @@ export async function settleMpesaTx(tx) {
 
 /** Ask Pesapal about a card deposit and settle it if it has finished. */
 export async function settleCardTx(tx) {
+  if (isPaystackTx(tx)) return settlePaystackTx(tx);
   if (tx.status === 'SUCCESS' || !tx.pesapal_order_tracking_id) return tx.status;
   const token = await getPesapalToken();
   const st = await queryTransaction(tx.pesapal_order_tracking_id, token);
@@ -187,6 +230,76 @@ export async function settleCardTx(tx) {
     return 'CANCELLED';
   }
   return 'PENDING';
+}
+
+/**
+ * Ask Paystack about a card deposit and settle it if it has finished. The
+ * event body is never trusted: status, currency and amount come from
+ * Paystack's verify API. Success credits even a CANCELLED row (late payment).
+ */
+async function settlePaystackTx(tx) {
+  if (tx.status === 'SUCCESS') return 'SUCCESS';
+  const reference = tx.metadata.paystack_reference;
+  const ageMin = (Date.now() - new Date(tx.created_at).getTime()) / 60_000;
+  const giveUpIfOld = async () => {
+    if (tx.status === 'PENDING' && ageMin > CARD_PENDING_GIVE_UP_MIN) {
+      await markTx(tx.id, { status: 'CANCELLED', result_desc: 'Paystack: not completed' });
+      return 'CANCELLED';
+    }
+    return tx.status;
+  };
+
+  let ps;
+  try {
+    ps = await verifyTransaction(reference);
+  } catch (err) {
+    // Paystack answers "reference not found" until the pilgrim opens checkout.
+    logger.info('[savings] Paystack verify not final yet', { txId: tx.id, error: err.message });
+    return giveUpIfOld();
+  }
+
+  const st = String(ps?.status || '').toLowerCase();
+  if (st === 'success') {
+    const expectedMinor = Math.round(Number(tx.metadata.charged_kes ?? tx.amount_kes) * 100);
+    const currency = String(ps.currency || '').toUpperCase();
+    const mismatch = currency !== 'KES' ? `Currency mismatch: ${currency || 'unknown'}`
+      : Number(ps.amount) !== expectedMinor ? `Amount mismatch: paid ${Number(ps.amount) / 100}`
+        : null;
+    if (mismatch) {
+      await markTx(tx.id, {
+        status: 'FAILED', result_desc: mismatch,
+        metadata: { ...tx.metadata, paid_amount_minor: Number(ps.amount) || null, paid_currency: currency || null },
+      }, { onlyIfPending: false });
+      logger.error('[savings] Paystack deposit mismatch — needs manual review', { txId: tx.id, reference, mismatch });
+      return 'FAILED';
+    }
+    const country = String(ps.authorization?.country_code || '').toUpperCase();
+    if (country && country !== 'KE' && (tx.metadata.card_region || 'local') === 'local') {
+      // Money is taken, so it is credited in full; Umrah Market absorbs the higher card cost.
+      logger.warn('[savings] international card paid as Kenyan card; surcharge not collected', { txId: tx.id, reference, country });
+    }
+    await creditDeposit(tx.id, { mpesaRef: reference, resultCode: '0', resultDesc: 'Paystack: success' });
+    return 'SUCCESS';
+  }
+
+  if (tx.status !== 'PENDING') return tx.status;
+  if (st === 'failed' || st === 'reversed') {
+    await markTx(tx.id, { status: 'FAILED', result_desc: `Paystack: ${st}` });
+    return 'FAILED';
+  }
+  // abandoned / ongoing / pending / processing / queued: not paid (yet).
+  return giveUpIfOld();
+}
+
+/** Paystack webhook (delegated from paystack.controller for LMM-… references). */
+export async function handleSavingsPaystackEvent(reference) {
+  if (!PAYSTACK_REF_RE.test(String(reference || ''))) return;
+  const tx = await findPaystackTx(reference);
+  if (!tx) {
+    logger.warn('[savings] Paystack webhook for unknown deposit', { reference });
+    return;
+  }
+  await settleCardTx(tx);
 }
 
 // ── GET /api/savings/summary ─────────────────────────────────────────────────
@@ -248,6 +361,9 @@ export const getSummary = async (req, res) => {
           maxMpesaDepositKes: SAVINGS.MAX_MPESA_DEPOSIT_KES,
           maxCardDepositKes: SAVINGS.MAX_CARD_DEPOSIT_KES,
         },
+        // Card checkout the deposit form should describe ('paystack' shows the
+        // Kenyan / international card choice and its surcharge).
+        card: { provider: savingsCardProvider(), intlCardSurchargePct: INTL_CARD_SURCHARGE_PCT },
         passport: passportStatusView(passport),
         transactions: txs || [],
         unreadNotifications: unread || 0,
@@ -413,6 +529,8 @@ export const depositCard = async (req, res) => {
       return fail(res, 400, `Card deposits are limited to KES ${SAVINGS.MAX_CARD_DEPOSIT_KES.toLocaleString()} each.`);
     }
 
+    if (savingsCardProvider() === 'paystack') return await depositCardPaystack(req, res, amount);
+
     const missing = ['PESAPAL_CONSUMER_KEY', 'PESAPAL_CONSUMER_SECRET', 'PESAPAL_IPN_URL'].filter((k) => !process.env[k]);
     if (missing.length) {
       logger.error('[savings] Pesapal misconfigured', { missing });
@@ -494,6 +612,68 @@ export const depositCard = async (req, res) => {
   }
 };
 
+// Card deposit through Paystack, settled in full to the holding subaccount.
+async function depositCardPaystack(req, res, amount) {
+  const userId = req.user.id;
+  const region = req.body?.cardRegion == null ? 'local' : String(req.body.cardRegion);
+  if (!CARD_REGIONS.includes(region)) return fail(res, 400, 'Choose a Kenyan or an international card.');
+  if (!req.user.email) return fail(res, 400, 'Add an email address to your account to pay by card, or use M-Pesa.');
+
+  const account = await ensureSavingsAccount(userId);
+  if (account.status !== 'active') return fail(res, 403, 'Your savings account is not active. Please contact support.');
+
+  const charge = savingsCardCharge(amount, region);
+  const reference = `LMM-${userId.slice(-6).toUpperCase()}-${Date.now()}`;
+  const metadata = {
+    provider: 'paystack', paystack_reference: reference, card_region: region,
+    card_fee_kes: charge.feeKes, charged_kes: charge.totalKes, holding_subaccount: holdingSubaccount(),
+  };
+  const { data: tx, error: insErr } = await supabaseAdmin
+    .from('savings_transactions')
+    .insert({
+      user_id: userId, type: 'DEPOSIT', direction: 'CREDIT', method: 'CARD', status: 'PENDING',
+      amount_kes: amount, phone: req.user.phone || null, metadata,
+    })
+    .select('id, receipt_no')
+    .single();
+  if (insErr) throw insErr;
+
+  let ps;
+  try {
+    ps = await initializeTransaction({
+      email: req.user.email,
+      amount: charge.totalKes * 100,
+      currency: 'KES',
+      reference,
+      channels: ['card'],
+      callback_url: savingsPesapalCallbackUrl(),
+      // Everything to the holding subaccount; it bears the Paystack fee.
+      subaccount: holdingSubaccount(),
+      transaction_charge: 0,
+      bearer: 'subaccount',
+      metadata: { purpose: 'lmm_savings', tx_id: tx.id, user_id: userId, amount_kes: amount, card_region: region },
+    });
+  } catch (err) {
+    await markTx(tx.id, { status: 'FAILED', result_desc: `Paystack: ${String(err.message).slice(0, 300)}` });
+    logger.error('[savings] Paystack initialize failed', { txId: tx.id, error: err.message });
+    return fail(res, 502, 'Could not start the card payment. Please try again or use M-Pesa.');
+  }
+  if (!ps?.authorization_url) {
+    await markTx(tx.id, { status: 'FAILED', result_desc: 'Invalid Paystack response' });
+    return fail(res, 502, 'Could not start the card payment. Please try again or use M-Pesa.');
+  }
+
+  return res.json({
+    success: true,
+    provider: 'paystack',
+    transactionId: tx.id,
+    receiptNo: tx.receipt_no,
+    redirectUrl: ps.authorization_url,
+    reference,
+    breakdown: charge,
+  });
+}
+
 // ── Shared status view after settling ────────────────────────────────────────
 async function depositStatusResponse(res, userId, txId) {
   const { data: tx } = await supabaseAdmin
@@ -546,6 +726,24 @@ export const getDepositStatus = async (req, res) => {
 // Called by the page Pesapal redirects back to.
 export const verifyCardDeposit = async (req, res) => {
   const userId = req.user.id;
+  // Paystack returns with ?reference=LMM-…; Pesapal with ?OrderTrackingId=…
+  const reference = String(req.body?.reference || '');
+  if (reference) {
+    if (!PAYSTACK_REF_RE.test(reference)) return fail(res, 400, 'Invalid payment reference.');
+    try {
+      const tx = await findPaystackTx(reference, userId);
+      if (!tx) return fail(res, 404, 'We could not find this deposit. If you were charged, contact support.');
+      try {
+        await settleCardTx(tx);
+      } catch (err) {
+        logger.warn('[savings] Paystack verify settle failed', { txId: tx.id, error: err.message });
+      }
+      return depositStatusResponse(res, userId, tx.id);
+    } catch (err) {
+      logger.error('[savings] verifyCardDeposit (Paystack) failed', { error: err.message });
+      return fail(res, 500, 'Could not verify the payment.');
+    }
+  }
   const orderTrackingId = String(req.body?.orderTrackingId || '');
   if (!/^[a-zA-Z0-9-]{10,60}$/.test(orderTrackingId)) return fail(res, 400, 'Invalid payment reference.');
   try {
