@@ -14,7 +14,8 @@
     "test:packages": "node --test --experimental-test-module-mocks \"tests/packages/*.test.mjs\"",
     "lint": "eslint .",
     "security-check": "npm audit && snyk test",
-    "test:documents": "node --test --experimental-test-module-mocks \"tests/documents/*.test.mjs\""
+    "test:documents": "node --test --experimental-test-module-mocks \"tests/documents/*.test.mjs\"",
+    "test:faqs": "node --test --experimental-test-module-mocks \"tests/faqs/*.test.mjs\""
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1006.0",

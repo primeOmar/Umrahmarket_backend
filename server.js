@@ -22,6 +22,7 @@ import safaricomRoutes, { safaricomAdminRouter } from './routes/safaricom.routes
 import agentPayoutDetailsRoutes, { payoutDetailsAdminRouter } from './routes/agentPayoutDetails.routes.js';
 import { startSafaricomPayoutJob } from './jobs/safaricomPayout.job.js';
 import depositPlansRoutes, { depositPlansAdminRouter, depositPlanMpesaCallback } from './routes/depositPlans.routes.js';
+import faqsRoutes, { faqsAdminRouter } from './routes/faqs.routes.js';
 import { startDepositPlansJob } from './jobs/depositPlans.job.js';
 import accountingRoutes from './routes/agent_accounting_route.js';
 import bookingsRouter from './routes/bookings.routes.js';
@@ -269,11 +270,13 @@ app.use('/api/superadmin/payments/safaricom', authenticateSuperadmin, safaricomA
 app.use('/api/superadmin/payments/providers', authenticateSuperadmin, providersAdminRouter);
 app.use('/api/superadmin/payout-details', authenticateSuperadmin, payoutDetailsAdminRouter);
 app.use('/api/superadmin/deposit-plans', authenticateSuperadmin, depositPlansAdminRouter);
+app.use('/api/superadmin/faqs', authenticateSuperadmin, faqsAdminRouter);
 app.use('/api/superadmin', superadminRoutes);
 app.use('/api/savings', savingsRoutes);
 app.use('/api/resources', resourcesRoutes);
 app.use('/api/blog', blogPublicRoutes);
 app.use('/api/publicchat', publicChatRoutes);
+app.use('/api/faqs', faqsRoutes);
 app.use('/api/visits', visitsRoutes);
 app.use('/api/agent_accounting', accountingRoutes);
 app.use('/api/fx', fxRoutes);
