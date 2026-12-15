@@ -304,3 +304,47 @@ test('resync: creates the subaccount from approved bank details; refuses unappro
   res = await call(ps.adminResyncSubaccount, { superadmin: { id: 7 }, body: { agentId: AGENT_ID, currency: 'USD' } });
   assert.equal(res.statusCode, 409);
 });
+
+// ── Disapprove approved details / approve rejected ones ─────────────────────
+const revoke = routeHandler(adminRouter, 'post', '/:id/revoke');
+const bankRow = () => rows().find((r) => r.method === 'bank');
+
+test('disapprove bank: unlinks and deactivates the Paystack subaccount; agent sees the reason', async () => {
+  await approveBank();
+  assert.equal(live().filter((a) => a.provider === 'paystack').length, 1);
+  const before = bankRow();
+  assert.equal((await asAdmin(revoke, { params: { id: before.id }, body: { reason: 'no', expectedUpdatedAt: before.updated_at } })).statusCode, 422);
+
+  const res = await asAdmin(revoke, { params: { id: before.id }, body: { reason: 'Account name does not match', expectedUpdatedAt: before.updated_at } });
+  assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+  assert.equal(bankRow().status, 'rejected');
+  assert.equal(bankRow().rejection_reason, 'Account name does not match');
+  assert.equal(live().filter((a) => a.provider === 'paystack').length, 0);
+  const deact = paystack.calls.find((c) => c.method === 'PUT' && c.body?.active === false);
+  assert.ok(deact, 'subaccount deactivated in Paystack');
+  const mine = await asAgent(getMine);
+  assert.equal(mine.body.data.bank.status, 'rejected');
+  assert.equal(mine.body.data.bank.rejectionReason, 'Account name does not match');
+});
+
+test('disapproved bank details can be approved again → Paystack subaccount back', async () => {
+  await approveBank();
+  let r = bankRow();
+  await asAdmin(revoke, { params: { id: r.id }, body: { reason: 'Checking the account', expectedUpdatedAt: r.updated_at } });
+  r = bankRow();
+  const res = await asAdmin(approve, { params: { id: r.id }, body: { expectedUpdatedAt: r.updated_at } });
+  assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+  assert.equal(bankRow().status, 'approved');
+  assert.equal(bankRow().rejection_reason, null);
+  assert.equal(live().filter((a) => a.provider === 'paystack').length, 1);
+});
+
+test('disapprove M-Pesa removes the Daraja destination; only approved details can be disapproved', async () => {
+  const { mpesa } = await submitAndLoad(putMpesa, PAYBILL);
+  assert.equal((await asAdmin(revoke, { params: { id: mpesa.id }, body: { reason: 'Not approved yet', expectedUpdatedAt: mpesa.updatedAt } })).statusCode, 409);
+  await asAdmin(approve, { params: { id: mpesa.id }, body: { expectedUpdatedAt: mpesa.updatedAt } });
+  const r = rows().find((x) => x.method === 'mpesa');
+  const res = await asAdmin(revoke, { params: { id: r.id }, body: { reason: 'Wrong paybill', expectedUpdatedAt: r.updated_at } });
+  assert.equal(res.statusCode, 200);
+  assert.equal(live().filter((a) => a.provider === 'safaricom').length, 0);
+});

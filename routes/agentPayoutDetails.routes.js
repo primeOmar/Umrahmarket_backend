@@ -9,7 +9,8 @@
 // Superadmin: /api/superadmin/payout-details         (authenticateSuperadmin)
 //   GET  /?status=pending|approved|rejected|all      → review queue (masked)
 //   GET  /agent/:agentId                             → full details (audited)
-//   POST /:id/approve  { expectedUpdatedAt }         → push to payout rail
+//   POST /:id/approve  { expectedUpdatedAt }         → push to payout rail (pending or rejected)
+//   POST /:id/revoke   { reason, expectedUpdatedAt } → disapprove approved details, stop payouts
 //   POST /:id/reject   { reason, expectedUpdatedAt }
 import express from 'express';
 import rateLimit from 'express-rate-limit';
@@ -19,7 +20,7 @@ import logger from '../config/logger.js';
 import {
   PayoutDetailsError, listPayoutBanks, validateBank, validateMpesa,
   getAgentPayoutDetails, saveAgentPayoutDetail,
-  listSubmissions, getAgentPayoutDetailsForAdmin, approveSubmission, rejectSubmission,
+  listSubmissions, getAgentPayoutDetailsForAdmin, approveSubmission, rejectSubmission, revokeApproval,
 } from '../services/payments/agentPayoutDetails.service.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -150,4 +151,20 @@ payoutDetailsAdminRouter.post('/:id/reject', limiter(60_000, 20, 'Too many reque
     await audit(req, 'PAYOUT_DETAILS_REJECTED', id, data.rejectionReason || '');
     return res.json({ success: true, data, message: 'Rejected. The agent will see your reason and can resubmit.' });
   } catch (err) { return sendError(res, err, 'Could not reject payout details'); }
+});
+
+payoutDetailsAdminRouter.post('/:id/revoke', limiter(60_000, 20, 'Too many requests.'), async (req, res) => {
+  const { id } = req.params;
+  if (!UUID_RE.test(id)) return res.status(400).json({ success: false, message: 'Invalid id' });
+  try {
+    const { detail, paystackNote } = await revokeApproval(id, req.superadmin?.id, req.body?.reason, req.body?.expectedUpdatedAt);
+    await audit(req, 'PAYOUT_DETAILS_REVOKED', id, detail.rejectionReason || '', 'success', paystackNote || '');
+    return res.json({
+      success: true, data: detail,
+      message: `Disapproved. Nothing more is paid to these details; the agent sees your reason.${paystackNote ? ` Note: ${paystackNote}` : ''}`,
+    });
+  } catch (err) {
+    await audit(req, 'PAYOUT_DETAILS_REVOKED', id, '', 'failed', err?.message || '');
+    return sendError(res, err, 'Could not disapprove payout details');
+  }
 });

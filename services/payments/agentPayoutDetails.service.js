@@ -269,11 +269,11 @@ export async function getAgentPayoutDetailsForAdmin(agentId) {
   };
 }
 
-async function loadForReview(id, expectedUpdatedAt) {
+async function loadForReview(id, expectedUpdatedAt, allowed = ['pending']) {
   const { data: row, error } = await supabaseAdmin.from(TABLE).select(SELECT).eq('id', id).maybeSingle();
   if (error) throw new PayoutDetailsError('Could not load submission', 500);
   if (!row) throw new PayoutDetailsError('Submission not found', 404);
-  if (row.status !== 'pending') throw new PayoutDetailsError(`This submission is already ${row.status}`, 409, 'NOT_PENDING');
+  if (!allowed.includes(row.status)) throw new PayoutDetailsError(`This submission is already ${row.status}`, 409, 'NOT_PENDING');
   if (!expectedUpdatedAt || new Date(expectedUpdatedAt).getTime() !== new Date(row.updated_at).getTime()) {
     throw new PayoutDetailsError('The agent changed these details while you were reviewing. Reload and check them again.', 409, 'STALE');
   }
@@ -284,7 +284,7 @@ async function loadForReview(id, expectedUpdatedAt) {
 async function finishReview(row, fields) {
   const { data, error } = await supabaseAdmin.from(TABLE)
     .update({ ...fields, reviewed_at: nowIso() })
-    .eq('id', row.id).eq('status', 'pending').eq('updated_at', row.updated_at)
+    .eq('id', row.id).eq('status', row.status).eq('updated_at', row.updated_at)
     .select(SELECT);
   if (error) throw new PayoutDetailsError('Could not update submission', 500);
   if (!data?.length) throw new PayoutDetailsError('The submission changed during review. Reload and check it again.', 409, 'STALE');
@@ -296,7 +296,8 @@ async function finishReview(row, fields) {
  * account verified. Bank → Paystack subaccount; M-Pesa → Daraja destination.
  */
 export async function approveSubmission(id, superadminId, expectedUpdatedAt) {
-  const row = await loadForReview(id, expectedUpdatedAt);
+  // Pending, or rejected/disapproved earlier (the superadmin can re-approve).
+  const row = await loadForReview(id, expectedUpdatedAt, ['pending', 'rejected']);
   const reviewer = String(superadminId ?? '');
   const now = nowIso();
 
@@ -368,7 +369,7 @@ export async function pushBankToPaystack(row, reviewer) {
       usable = null; // not in this Paystack mode: make a fresh one
     }
   }
-  const sub = usable ? await updateSubaccount(usable, payload) : await createSubaccount(payload);
+  const sub = usable ? await updateSubaccount(usable, { ...payload, active: true }) : await createSubaccount(payload);
   const code = sub?.subaccount_code || usable;
   if (!code) throw new Error('Paystack did not return a subaccount code');
   const live = {
@@ -415,6 +416,48 @@ export async function approvedBankRows() {
   const { data } = await supabaseAdmin.from(TABLE).select(SELECT).eq('method', 'bank').eq('status', 'approved');
   const names = await agentNames([...new Set((data || []).map((r) => r.agent_id))]);
   return (data || []).map((r) => ({ ...maskedView(r), agentId: r.agent_id, providerError: r.provider_error, ...names.get(r.agent_id) }));
+}
+
+/**
+ * Disapprove details that were approved: the live payout account is removed
+ * (bank → the Paystack link is deleted and the subaccount deactivated in
+ * Paystack; M-Pesa → the Daraja destination is deleted), so nothing more is
+ * paid there. The row becomes 'rejected' with the reason, which the agent
+ * sees; the superadmin can approve it again later, or the agent can resubmit.
+ * @returns {{ detail, paystackNote: string|null }}
+ */
+export async function revokeApproval(id, superadminId, reason, expectedUpdatedAt) {
+  const text = str(reason).trim().replace(/\s+/g, ' ');
+  if (text.length < 5 || text.length > 500) throw new PayoutDetailsError('Give the agent a reason (5–500 characters)', 422);
+  const row = await loadForReview(id, expectedUpdatedAt, ['approved']);
+  let paystackNote = null;
+
+  if (row.method === 'bank') {
+    const { data: links } = await supabaseAdmin.from('agency_payout_accounts')
+      .select('id, paystack_subaccount_code')
+      .eq('agent_id', row.agent_id).eq('provider', 'paystack').eq('settlement_currency', row.settlement_currency);
+    for (const l of links || []) {
+      if (!l.paystack_subaccount_code) continue;
+      try {
+        await updateSubaccount(l.paystack_subaccount_code, { active: false });
+      } catch (err) {
+        // Best effort (e.g. a test-mode code under the live key). The link is removed anyway.
+        paystackNote = `Could not deactivate ${l.paystack_subaccount_code} in Paystack: ${String(err?.message || 'error').slice(0, 200)}`;
+      }
+    }
+    const { error } = await supabaseAdmin.from('agency_payout_accounts').delete()
+      .eq('agent_id', row.agent_id).eq('provider', 'paystack').eq('settlement_currency', row.settlement_currency);
+    if (error) throw new PayoutDetailsError('Could not remove the Paystack payout account', 500);
+  } else {
+    const { error } = await supabaseAdmin.from('agency_payout_accounts').delete()
+      .eq('agent_id', row.agent_id).eq('provider', 'safaricom');
+    if (error) throw new PayoutDetailsError('Could not remove the M-Pesa payout account', 500);
+  }
+
+  const done = await finishReview(row, {
+    status: 'rejected', reviewed_by: String(superadminId ?? ''), rejection_reason: text, provider_error: paystackNote,
+  });
+  return { detail: maskedView(done), paystackNote };
 }
 
 export async function rejectSubmission(id, superadminId, reason, expectedUpdatedAt) {

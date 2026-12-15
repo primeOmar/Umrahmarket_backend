@@ -1,7 +1,7 @@
 // In-memory stand-in for the supabase-js query builder, covering just the
 // surface the PesaPal / accounting code uses. No network, no real database.
 //
-// Supported: from(t).select/insert/update/upsert, eq/neq/in/gte/lte/not(col,'is',null),
+// Supported: from(t).select/insert/update/upsert/delete, eq/neq/in/gte/lte/not(col,'is',null),
 // order, range, limit, single, maybeSingle, and rpc(). Embedded joins
 // `package:packages(...)` / `package:package_id(...)` / `package:packages!inner(...)`
 // and the nested `agent:profiles!...(...)` are resolved from the in-memory
@@ -80,6 +80,7 @@ export function createFakeSupabase() {
     insert(payload) { this.op = 'insert'; this.payload = payload; return this; }
     update(payload) { this.op = 'update'; this.payload = payload; return this; }
     upsert(payload, opts = {}) { this.op = 'upsert'; this.payload = payload; this.upsertOpts = opts; return this; }
+    delete() { this.op = 'delete'; return this; }
     eq(col, val)  { this.filters.push({ op: 'eq', col, val }); return this; }
     neq(col, val) { this.filters.push({ op: 'neq', col, val }); return this; }
     in(col, val)  { this.filters.push({ op: 'in', col, val }); return this; }
@@ -156,6 +157,13 @@ export function createFakeSupabase() {
       if (this.op === 'update') {
         const hit = rows.filter((r) => matches(r, this.filters));
         for (const r of hit) Object.assign(r, clone(this.payload));
+        if (!this.returning) return { data: null, error: null, count: hit.length };
+        return this.shape(hit.map((r) => hydrate(r, this.cols)));
+      }
+
+      if (this.op === 'delete') {
+        const hit = rows.filter((r) => matches(r, this.filters));
+        for (const r of hit) rows.splice(rows.indexOf(r), 1);
         if (!this.returning) return { data: null, error: null, count: hit.length };
         return this.shape(hit.map((r) => hydrate(r, this.cols)));
       }
