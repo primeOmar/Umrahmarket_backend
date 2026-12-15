@@ -18,7 +18,7 @@
 //    approved unseen.
 import { supabaseAdmin } from '../../config/supabase.js';
 import { encryptField, decryptField, last4 } from '../../utils/fieldCrypto.js';
-import { createSubaccount, updateSubaccount, listBanks } from './paystack.client.js';
+import { createSubaccount, updateSubaccount, fetchSubaccount, listBanks, isTestMode } from './paystack.client.js';
 import { AGENT_CUT_PCT } from './agentCutPolicy.js';
 
 export class PayoutDetailsError extends Error {
@@ -315,34 +315,7 @@ export async function approveSubmission(id, superadminId, expectedUpdatedAt) {
         : await supabaseAdmin.from('agency_payout_accounts').insert(live);
       if (error) throw new Error('Could not save the M-Pesa payout account');
     } else {
-      const currency = row.settlement_currency;
-      const { data: existing } = await supabaseAdmin.from('agency_payout_accounts')
-        .select('id, paystack_subaccount_code')
-        .eq('agent_id', row.agent_id).eq('provider', 'paystack').eq('settlement_currency', currency)
-        .maybeSingle();
-      const { data: profile } = await supabaseAdmin.from('profiles')
-        .select('company_name, email').eq('id', row.agent_id).maybeSingle();
-      const payload = {
-        business_name: (profile?.company_name || row.account_name).slice(0, 100),
-        settlement_bank: row.bank_code,
-        account_number: decryptField(row.account_number_enc),
-        // Per-transaction transaction_charge (standard 6%) overrides this; it is a safety net.
-        percentage_charge: AGENT_CUT_PCT,
-        ...(profile?.email ? { primary_contact_email: profile.email } : {}),
-      };
-      const sub = existing?.paystack_subaccount_code
-        ? await updateSubaccount(existing.paystack_subaccount_code, payload)
-        : await createSubaccount(payload);
-      const code = sub?.subaccount_code || existing?.paystack_subaccount_code;
-      if (!code) throw new Error('Paystack did not return a subaccount code');
-      const live = {
-        agent_id: row.agent_id, provider: 'paystack', paystack_subaccount_code: code,
-        settlement_currency: currency, verified_at: now, verified_by: reviewer, updated_at: now,
-      };
-      const { error } = existing
-        ? await supabaseAdmin.from('agency_payout_accounts').update(live).eq('id', existing.id)
-        : await supabaseAdmin.from('agency_payout_accounts').insert(live);
-      if (error) throw new Error('Paystack subaccount created but could not be saved; approve again to retry');
+      await pushBankToPaystack(row, reviewer);
     }
   } catch (err) {
     if (err?.name === 'FieldCryptoUnavailableError') throw new PayoutDetailsError('Payout details are temporarily unavailable', 503, 'CRYPTO_UNAVAILABLE');
@@ -356,6 +329,92 @@ export async function approveSubmission(id, superadminId, expectedUpdatedAt) {
 
   const done = await finishReview(row, { status: 'approved', reviewed_by: reviewer, rejection_reason: null, provider_error: null });
   return maskedView(done);
+}
+
+const isNotFound = (err) => /not\s*found/i.test(String(err?.message || '')) || err?.details?.status === false && /not\s*found/i.test(String(err?.details?.message || ''));
+
+/**
+ * Create or update the agency's Paystack subaccount from an approved/approving
+ * bank row and save it as their live payout account. Self-healing: if the
+ * stored code doesn't exist for the current key (e.g. it was made with the
+ * test key and the server now uses the live key), a new one is created.
+ * Throws with Paystack's own message on failure.
+ * @returns {Promise<{ code: string, created: boolean }>}
+ */
+export async function pushBankToPaystack(row, reviewer) {
+  const now = nowIso();
+  const currency = row.settlement_currency;
+  const { data: existing } = await supabaseAdmin.from('agency_payout_accounts')
+    .select('id, paystack_subaccount_code')
+    .eq('agent_id', row.agent_id).eq('provider', 'paystack').eq('settlement_currency', currency)
+    .maybeSingle();
+  const { data: profile } = await supabaseAdmin.from('profiles')
+    .select('company_name, email').eq('id', row.agent_id).maybeSingle();
+  const payload = {
+    business_name: (profile?.company_name || row.account_name).slice(0, 100),
+    settlement_bank: row.bank_code,
+    account_number: decryptField(row.account_number_enc),
+    // Per-transaction transaction_charge (standard 6%) overrides this; it is a safety net.
+    percentage_charge: AGENT_CUT_PCT,
+    ...(profile?.email ? { primary_contact_email: profile.email } : {}),
+  };
+
+  let usable = existing?.paystack_subaccount_code || null;
+  if (usable) {
+    try {
+      await fetchSubaccount(usable);
+    } catch (err) {
+      if (!isNotFound(err)) throw err;
+      usable = null; // not in this Paystack mode: make a fresh one
+    }
+  }
+  const sub = usable ? await updateSubaccount(usable, payload) : await createSubaccount(payload);
+  const code = sub?.subaccount_code || usable;
+  if (!code) throw new Error('Paystack did not return a subaccount code');
+  const live = {
+    agent_id: row.agent_id, provider: 'paystack', paystack_subaccount_code: code,
+    settlement_currency: currency, verified_at: now, verified_by: String(reviewer ?? ''), updated_at: now,
+  };
+  const { error } = existing
+    ? await supabaseAdmin.from('agency_payout_accounts').update(live).eq('id', existing.id)
+    : await supabaseAdmin.from('agency_payout_accounts').insert(live);
+  if (error) throw new Error(`Paystack subaccount ${code} was created but could not be saved (${error.message}). Use "Create in Paystack" again to retry.`);
+  return { code, created: !usable };
+}
+
+/**
+ * Superadmin: (re)create the Paystack subaccount from the agency's APPROVED
+ * bank details, e.g. after switching from the test to the live key, or when
+ * an earlier attempt failed. Records Paystack's error on the row.
+ */
+export async function resyncBankSubaccount(agentId, currency, superadminId) {
+  const cur = String(currency || 'KES').toUpperCase();
+  const { data: row, error } = await supabaseAdmin.from(TABLE).select(SELECT)
+    .eq('agent_id', agentId).eq('method', 'bank').maybeSingle();
+  if (error) throw new PayoutDetailsError('Could not load the bank details', 500);
+  if (!row || row.status !== 'approved') {
+    throw new PayoutDetailsError('This agency has no approved bank details. Approve their bank details under Agency payout details first.', 409, 'NOT_APPROVED');
+  }
+  if (row.settlement_currency !== cur) {
+    throw new PayoutDetailsError(`The approved bank account settles in ${row.settlement_currency}, not ${cur}.`, 409, 'CURRENCY_MISMATCH');
+  }
+  try {
+    const out = await pushBankToPaystack(row, superadminId);
+    await supabaseAdmin.from(TABLE).update({ provider_error: null }).eq('id', row.id);
+    return { ...out, mode: isTestMode() ? 'test' : 'live' };
+  } catch (err) {
+    if (err?.name === 'FieldCryptoUnavailableError') throw new PayoutDetailsError('Payout details are temporarily unavailable (encryption key missing on the server)', 503, 'CRYPTO_UNAVAILABLE');
+    const message = String(err?.message || 'Provider error').slice(0, 300);
+    await supabaseAdmin.from(TABLE).update({ provider_error: message }).eq('id', row.id);
+    throw new PayoutDetailsError(`Paystack refused: ${message}`, 502, 'PROVIDER_FAILED');
+  }
+}
+
+/** Approved bank details per agency+currency (masked), for the health view. */
+export async function approvedBankRows() {
+  const { data } = await supabaseAdmin.from(TABLE).select(SELECT).eq('method', 'bank').eq('status', 'approved');
+  const names = await agentNames([...new Set((data || []).map((r) => r.agent_id))]);
+  return (data || []).map((r) => ({ ...maskedView(r), agentId: r.agent_id, providerError: r.provider_error, ...names.get(r.agent_id) }));
 }
 
 export async function rejectSubmission(id, superadminId, reason, expectedUpdatedAt) {

@@ -3,7 +3,7 @@ import express from 'express';
 import rateLimit from 'express-rate-limit';
 import { requireAuth } from '../middleware/auth.middleware.js';
 import {
-  initialize, verify, webhook, adminListBanks, adminListSubaccounts, adminUpsertSubaccount,
+  initialize, verify, webhook, adminListBanks, adminListSubaccounts, adminUpsertSubaccount, adminResyncSubaccount,
 } from '../controllers/paystack.controller.js';
 
 const limiter = (max, message) => rateLimit({
@@ -23,3 +23,4 @@ export const paystackAdminRouter = express.Router();
 paystackAdminRouter.get('/banks', adminListBanks);
 paystackAdminRouter.get('/subaccounts', adminListSubaccounts);
 paystackAdminRouter.post('/subaccounts', adminUpsertSubaccount);
+paystackAdminRouter.post('/subaccounts/resync', adminResyncSubaccount);

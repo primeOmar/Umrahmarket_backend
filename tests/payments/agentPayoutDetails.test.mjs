@@ -235,3 +235,72 @@ test('admin endpoints reject malformed ids', async () => {
   const res = await asAdmin(approve, { params: { id: "1' or 1=1" }, body: {} });
   assert.equal(res.statusCode, 400);
 });
+
+// ── Paystack subaccount health / resync (test → live key, failed attempts) ──
+const ps = await appModule('controllers/paystack.controller.js');
+const approveBank = async () => {
+  await asAgent(putBank, BANK);
+  const row = rows().find((r) => r.method === 'bank');
+  return asAdmin(approve, { params: { id: row.id }, body: { expectedUpdatedAt: row.updated_at } });
+};
+
+test('approve bank: a stored code unknown to the current key is replaced by a new subaccount', async () => {
+  live().push({ id: 'old', agent_id: AGENT_ID, provider: 'paystack', paystack_subaccount_code: 'ACCT_from_test_mode', settlement_currency: 'KES', verified_at: '2026-12-01T00:00:00Z' });
+  const res = await approveBank();
+  assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+  assert.ok(paystack.calls.some((c) => c.method === 'POST' && c.url.endsWith('/subaccount')));
+  assert.equal(live().find((a) => a.provider === 'paystack').paystack_subaccount_code, 'ACCT_test_new');
+});
+
+test('approve bank: Paystack\'s refusal reaches the superadmin and is stored on the submission', async () => {
+  paystack.verifyError = null;
+  await asAgent(putBank, BANK);
+  const row = rows().find((r) => r.method === 'bank');
+  const realPost = paystack.calls.push.bind(paystack.calls);
+  paystack.calls.push = (c) => {
+    realPost(c);
+    if (c.method === 'POST' && c.url.endsWith('/subaccount')) {
+      const e = new Error('Request failed'); e.response = { status: 400, data: { status: false, message: 'Account number is invalid' } }; throw e;
+    }
+    return 0;
+  };
+  try {
+    const res = await asAdmin(approve, { params: { id: row.id }, body: { expectedUpdatedAt: row.updated_at } });
+    assert.equal(res.statusCode, 502);
+    assert.match(res.body.message, /Account number is invalid/);
+    assert.equal(rows().find((r) => r.method === 'bank').status, 'pending');
+    assert.match(rows().find((r) => r.method === 'bank').provider_error, /Account number is invalid/);
+  } finally { paystack.calls.push = realPost; }
+});
+
+test('subaccount list: reports key mode, Paystack status and approved banks without a subaccount', async () => {
+  await approveBank();
+  // A second agency approved earlier whose live row is gone (e.g. never saved).
+  live().length = 0;
+  let res = await call(ps.adminListSubaccounts, { superadmin: { id: 7 }, query: {} });
+  assert.equal(res.body.mode, 'test');
+  assert.equal(res.body.approvedWithoutSubaccount.length, 1);
+  assert.equal(res.body.approvedWithoutSubaccount[0].agentId, AGENT_ID);
+
+  live().push({ id: 'x', agent_id: AGENT_ID, provider: 'paystack', paystack_subaccount_code: 'ACCT_gone', settlement_currency: 'KES', verified_at: '2026-12-01T00:00:00Z' });
+  res = await call(ps.adminListSubaccounts, { superadmin: { id: 7 }, query: { check: '1' } });
+  assert.equal(res.body.checked, true);
+  assert.equal(res.body.data[0].paystackStatus, 'missing');
+  assert.equal(res.body.approvedWithoutSubaccount.length, 0);
+});
+
+test('resync: creates the subaccount from approved bank details; refuses unapproved ones', async () => {
+  let res = await call(ps.adminResyncSubaccount, { superadmin: { id: 7 }, body: { agentId: AGENT_ID, currency: 'KES' } });
+  assert.equal(res.statusCode, 409);
+  assert.match(res.body.message, /no approved bank details/);
+
+  await approveBank();
+  live().length = 0;
+  res = await call(ps.adminResyncSubaccount, { superadmin: { id: 7 }, body: { agentId: AGENT_ID, currency: 'KES' } });
+  assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+  assert.match(res.body.message, /Created Paystack subaccount ACCT_test_new \(test mode\)/);
+  assert.equal(live()[0].paystack_subaccount_code, 'ACCT_test_new');
+
+  res = await call(ps.adminResyncSubaccount, { superadmin: { id: 7 }, body: { agentId: AGENT_ID, currency: 'USD' } });
+  assert.equal(res.statusCode, 409);
+});

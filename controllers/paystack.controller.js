@@ -21,8 +21,9 @@ import { checkoutOptions } from '../services/payments/providers.registry.js';
 import { paystackSplitParams, paystackFinancials, toFinancialsRow, CARD_REGIONS, NEW_MODEL_COMMISSION_PCT } from '../services/payments/financials.js';
 import {
   initializeTransaction, verifyTransaction, isValidWebhookSignature,
-  createSubaccount, updateSubaccount, fetchSubaccount, listBanks,
+  createSubaccount, updateSubaccount, fetchSubaccount, listBanks, isTestMode,
 } from '../services/payments/paystack.client.js';
+import { resyncBankSubaccount, approvedBankRows, PayoutDetailsError } from '../services/payments/agentPayoutDetails.service.js';
 import {
   BOOKING_SELECT_FULL, claimSuccess, markFailedUnlessSucceeded, waitForBooking, insertBookingOnce,
 } from '../services/payments/exactlyOnce.js';
@@ -380,12 +381,39 @@ export const adminListBanks = async (req, res) => {
   }
 };
 
-export const adminListSubaccounts = async (_req, res) => {
+// Is this stored code really a subaccount for the key the server uses now?
+async function paystackHealth(code) {
+  try {
+    const sub = await fetchSubaccount(code);
+    return {
+      paystackStatus: sub?.active === false ? 'inactive' : 'found',
+      paystackBusinessName: sub?.business_name ?? null,
+      paystackBank: sub?.settlement_bank ?? null,
+      paystackAccount: sub?.account_number ? `•••• ${String(sub.account_number).slice(-4)}` : null,
+    };
+  } catch (err) {
+    const msg = String(err?.message || 'Paystack error');
+    return /not\s*found/i.test(msg)
+      ? { paystackStatus: 'missing', paystackError: 'Not found in Paystack with the current key' }
+      : { paystackStatus: 'error', paystackError: msg };
+  }
+}
+
+export const adminListSubaccounts = async (req, res) => {
   const { data, error } = await supabaseAdmin
     .from('agency_payout_accounts')
     .select('id, agent_id, provider, paystack_subaccount_code, settlement_currency, verified_at, verified_by, created_at, updated_at')
     .eq('provider', 'paystack');
-  if (error) return res.status(500).json({ success: false, message: 'Failed to load subaccounts' });
+  if (error) return res.status(500).json({ success: false, message: `Failed to load subaccounts: ${error.message}` });
+  const mode = process.env.PAYSTACK_SECRET_KEY ? (isTestMode() ? 'test' : 'live') : 'not-configured';
+  const check = String(req.query?.check || '') === '1' && mode !== 'not-configured';
+  const health = check
+    ? new Map(await Promise.all((data || []).map(async (r) => [r.id, await paystackHealth(r.paystack_subaccount_code)])))
+    : new Map();
+  let approved = [];
+  try { approved = await approvedBankRows(); } catch { /* table missing: nothing to compare */ }
+  const has = new Set((data || []).map((r) => `${r.agent_id}|${r.settlement_currency}`));
+  const approvedWithoutSubaccount = approved.filter((b) => !has.has(`${b.agentId}|${b.currency}`));
   const ids = [...new Set((data || []).map((r) => r.agent_id))];
   let names = new Map();
   if (ids.length) {
@@ -394,11 +422,34 @@ export const adminListSubaccounts = async (_req, res) => {
   }
   return res.json({
     success: true,
+    mode,
+    checked: check,
+    approvedWithoutSubaccount,
     data: (data || []).map((r) => {
       const p = names.get(r.agent_id);
-      return { ...r, agentName: p ? `${p.first_name ?? ''} ${p.last_name ?? ''}`.trim() : null, agentNumber: p?.agent_number ?? null };
+      return { ...r, ...(health.get(r.id) || {}), agentName: p ? `${p.first_name ?? ''} ${p.last_name ?? ''}`.trim() : null, agentNumber: p?.agent_number ?? null };
     }),
   });
+};
+
+/** Body: { agentId, currency } → (re)create the subaccount from approved bank details. */
+export const adminResyncSubaccount = async (req, res) => {
+  const agentId = String(req.body?.agentId || '');
+  const currency = String(req.body?.currency || 'KES').toUpperCase();
+  if (!/^[0-9a-f-]{36}$/i.test(agentId)) return res.status(400).json({ success: false, message: 'agentId is required' });
+  try {
+    const out = await resyncBankSubaccount(agentId, currency, req.superadmin?.id);
+    await audit(req, 'PAYSTACK_SUBACCOUNT_RESYNC', agentId, `${currency} ${out.code}`);
+    return res.json({
+      success: true,
+      data: out,
+      message: `${out.created ? 'Created' : 'Updated'} Paystack subaccount ${out.code} (${out.mode} mode).`,
+    });
+  } catch (err) {
+    await audit(req, 'PAYSTACK_SUBACCOUNT_RESYNC', agentId, currency, 'failed', String(err?.message || '').slice(0, 300));
+    const status = err instanceof PayoutDetailsError ? err.status : 502;
+    return res.status(status).json({ success: false, code: err?.code, message: err?.message || 'Paystack error' });
+  }
 };
 
 /** Body: { agentId, currency, businessName, settlementBank, accountNumber, contactEmail? } */
