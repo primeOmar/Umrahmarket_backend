@@ -53,3 +53,6 @@ select * from (values
    array['suspended','restrictions','closed','ban','open','travel ban'], array['travel','saudi','kenya','now'], array['is travel open','travel restrictions','can i travel'], 5)
 ) as v(question, answer, strong_keywords, keywords, phrases, sort_order)
 where not exists (select 1 from public.chat_faqs);
+
+-- Make Supabase's API see the new table straight away.
+NOTIFY pgrst, 'reload schema';

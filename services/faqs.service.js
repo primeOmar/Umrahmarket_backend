@@ -20,10 +20,18 @@ const PUBLIC_CACHE_MS = 60_000;
 const MAX_TERMS = 30;
 const MAX_TERM_LEN = 60;
 
-const isMissingTable = (err) => err?.code === '42P01' || /relation .*chat_faqs.* does not exist/i.test(String(err?.message || ''));
-const dbError = (err, fallback) => (isMissingTable(err)
-  ? new FaqError('FAQs are not set up yet: run sql/2026-12-15_chat_faqs.sql in Supabase.', 503, 'MIGRATION_REQUIRED')
-  : new FaqError(fallback, 500));
+// Postgres says 42P01; Supabase's API (PostgREST) says PGRST205 "Could not find
+// the table ... in the schema cache". A missing column (old table) is 42703 / PGRST204.
+const MISSING_CODES = new Set(['42P01', 'PGRST205', '42703', 'PGRST204']);
+const isMissingTable = (err) => MISSING_CODES.has(err?.code)
+  || /chat_faqs.*(does not exist|schema cache)|schema cache.*chat_faqs/i.test(String(err?.message || ''));
+const logDbError = (where, err) => console.error(`[faqs] ${where}:`, err?.code || '-', err?.message || err, err?.hint || '');
+const dbError = (err, fallback) => {
+  logDbError(fallback, err);
+  return isMissingTable(err)
+    ? new FaqError('FAQs are not set up yet: run sql/2026-12-15_chat_faqs.sql in the Supabase SQL editor, then reload the page.', 503, 'MIGRATION_REQUIRED')
+    : new FaqError(`${fallback}${err?.code ? ` (database error ${err.code})` : ''}`, 500);
+};
 
 let publicCache = { at: 0, rows: null };
 export const invalidateFaqCache = () => { publicCache = { at: 0, rows: null }; };
@@ -136,8 +144,8 @@ export async function listPublicFaqs({ now = Date.now() } = {}) {
   const { data, error } = await supabaseAdmin.from(TABLE).select(SELECT)
     .eq('active', true).order('sort_order', { ascending: true }).order('created_at', { ascending: true });
   if (error) {
-    if (isMissingTable(error)) return [];
-    throw new FaqError('Could not load FAQs', 500);
+    if (isMissingTable(error)) { logDbError('public list (table missing)', error); return []; }
+    throw dbError(error, 'Could not load FAQs');
   }
   const rows = (data || []).map((r) => {
     const { active, createdAt, ...pub } = toApi(r); // eslint-disable-line no-unused-vars

@@ -71,3 +71,11 @@ test('missing table: admin gets the migration message, public list is just empty
   assert.match(res.body.message, /2026-12-15_chat_faqs\.sql/);
   assert.deepEqual((await call(publicList, {})).body.data, []);
 });
+
+test('missing table as Supabase reports it (PGRST205): migration message, not a 500', async () => {
+  db.selectErrors.chat_faqs = { code: 'PGRST205', message: "Could not find the table 'public.chat_faqs' in the schema cache" };
+  const res = await asAdmin(list);
+  assert.equal(res.statusCode, 503);
+  assert.equal(res.body.code, 'MIGRATION_REQUIRED');
+  assert.deepEqual((await call(publicList, {})).body.data, []);
+});
