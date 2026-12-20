@@ -4,6 +4,7 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { requireAuth } from '../middleware/auth.middleware.js';
 import { parseDocumentData, uploadDocumentsToR2 } from '../middleware/uploads/Uploadtocloudflare.js';
 import { supabaseAdmin } from '../config/supabase.js';
+import { isGoogleMapsUrl } from '../lib/agentPublicProfile.js';
 import rateLimit from 'express-rate-limit';
 
 const router = express.Router();
@@ -382,18 +383,15 @@ router.patch('/office-location', requireAuth, async (req, res) => {
     const { mapsUrl } = req.body;
     if (!mapsUrl) return res.status(400).json({ success: false, error: 'mapsUrl is required.' });
 
-    // Basic validation
-    const isGoogleMaps =
-      mapsUrl.includes('google.com/maps') ||
-      mapsUrl.includes('maps.app.goo.gl') ||
-      mapsUrl.includes('goo.gl/maps');
-    if (!isGoogleMaps) {
+    // A real https Google Maps link only: this link is shown publicly, so it
+    // must not be usable to point pilgrims at the agency's own website.
+    if (typeof mapsUrl !== 'string' || !isGoogleMapsUrl(mapsUrl)) {
       return res.status(400).json({ success: false, error: 'Please provide a valid Google Maps URL.' });
     }
 
     const { error } = await supabaseAdmin
       .from('profiles')
-      .update({ office_maps_url: mapsUrl, updated_at: new Date().toISOString() })
+      .update({ office_maps_url: mapsUrl.trim(), updated_at: new Date().toISOString() })
       .eq('id', req.userId);
 
     if (error) throw error;

@@ -3,6 +3,35 @@ import express from 'express';
 import { supabaseAdmin } from '../config/supabase.js';
 import { requireAuth } from '../middleware/auth.middleware.js';
 import { sendBookingReceiptEmail } from '../services/bookingReceipt.service.js';
+import { getPassportSignedUrl } from '../middleware/uploads/PassportUpload.js';
+import { isReleasedToAgent, isMigrationMissing } from '../services/passportReview.service.js';
+import logger from '../config/logger.js';
+
+// What the agent may see of a traveler's passport. Nothing but the stage until
+// it has passed BOTH the automatic check and the superadmin's approval
+// (services/passportReview.service.js → isReleasedToAgent).
+const AGENT_PASSPORT_FIELDS = 'id, user_id, package_id, traveler_index, full_name, given_names, surname, verification_status, passport_number, nationality, date_of_birth, passport_expiry, face_photo_url, image_key, admin_review_status, released_to_agent_at';
+function agentPassportView(row) {
+  const released = isReleasedToAgent(row);
+  const base = {
+    id: row.id,
+    travelerIndex: row.traveler_index ?? 0,
+    released,
+    stage: released ? 'verified' : 'in_review',
+  };
+  if (!released) return base;
+  return {
+    ...base,
+    name: row.full_name || [row.given_names, row.surname].filter(Boolean).join(' ') || null,
+    passportNumber: row.passport_number || null,
+    nationality: row.nationality || null,
+    dateOfBirth: row.date_of_birth || null,
+    passportExpiry: row.passport_expiry || null,
+    facePhotoUrl: row.face_photo_url || null,
+    hasImage: !!row.image_key,
+    releasedAt: row.released_to_agent_at || null,
+  };
+}
 
 const router = express.Router();
 
@@ -158,24 +187,29 @@ router.get('/agent-clients', requireAuth, async (req, res) => {
     // regardless of actual state.
     const { data: passportRows, error: passErr } = await supabaseAdmin
       .from('passport_verifications')
-      .select('user_id, package_id, verification_status, verified, passport_number, nationality, date_of_birth, passport_expiry, face_photo_url')
+      .select(AGENT_PASSPORT_FIELDS)
       .in('user_id', userIds)
       .in('package_id', packageIds);
 
     if (passErr) {
-      // Don't fail the whole dashboard if this lookup has a problem —
-      // clients just show as unverified, same as before this fix existed.
-      
+      // Don't fail the whole dashboard: travelers just show "being verified".
+      // Before sql/2026-12-19_passport_review.sql runs, nothing is released.
+      logger.warn('agent-clients: passport lookup failed', { code: passErr.code, migrationMissing: isMigrationMissing(passErr), error: passErr.message });
     }
 
-    const passportMap = Object.fromEntries(
-      (passportRows || []).map(p => [`${p.user_id}|${p.package_id}`, p])
-    );
+    const passportMap = {};
+    for (const p of passErr ? [] : (passportRows || [])) {
+      (passportMap[`${p.user_id}|${p.package_id}`] ||= []).push(p);
+    }
+    for (const list of Object.values(passportMap)) list.sort((a, b) => (a.traveler_index ?? 0) - (b.traveler_index ?? 0));
 
     const clients = bookings.map(b => {
       const profile = profileMap[b.user_id] || {};
       const fx      = paymentFxMap[b.payment_id] || {};
-      const passport = passportMap[`${b.user_id}|${b.package_id}`] || null;
+      const passports = (passportMap[`${b.user_id}|${b.package_id}`] || []).map(agentPassportView);
+      // The lead traveler's passport fills the older single-passport fields.
+      const lead = passports.find((p) => p.travelerIndex === 0) || passports[0] || null;
+      const passport = lead?.released ? lead : null;
       return {
         bookingId:     b.id,
         userId:        b.user_id,
@@ -195,15 +229,16 @@ router.get('/agent-clients', requireAuth, async (req, res) => {
         currency:      b.currency || 'KES',
         notes:         b.notes,
         bookedAt:      b.created_at,
-        // Passport / ID-card fields — null/false when no verification row
-        // exists yet (client hasn't reached that step), not an error state.
-        passportVerified: passport?.verification_status === 'verified',
-        passportStatus:   passport?.verification_status || null,
-        passportNumber:   passport?.passport_number || null,
+        // Passport fields are filled only once the lead traveler's passport
+        // passed both checks; until then the agent sees "in review".
+        passportVerified: !!passport,
+        passportStatus:   passport ? 'verified' : (lead ? 'in_review' : null),
+        passportNumber:   passport?.passportNumber || null,
         nationality:      passport?.nationality || null,
-        dateOfBirth:      passport?.date_of_birth || null,
-        passportExpiry:   passport?.passport_expiry || null,
-        facePhotoUrl:     passport?.face_photo_url || null,
+        dateOfBirth:      passport?.dateOfBirth || null,
+        passportExpiry:   passport?.passportExpiry || null,
+        facePhotoUrl:     passport?.facePhotoUrl || null,
+        passports,
       };
     });
 
@@ -211,6 +246,48 @@ router.get('/agent-clients', requireAuth, async (req, res) => {
   } catch (err) {
     
     return res.status(500).json({ success: false, message: 'Server error' });
+  }
+});
+
+// GET /api/bookings/agent-clients/passports/:passportId/image
+// A 5-minute link to the passport scan, for the agent who owns the package,
+// and only once the passport passed both checks.
+router.get('/agent-clients/passports/:passportId/image', requireAuth, async (req, res) => {
+  try {
+    const agentId = req.user?.id;
+    if (!agentId) return res.status(401).json({ success: false, message: 'Unauthorised' });
+    if (req.user.role !== 'agent') return res.status(403).json({ success: false, message: 'Forbidden' });
+    const { passportId } = req.params;
+    if (!/^[0-9A-Za-z-]{1,64}$/.test(String(passportId || ''))) return res.status(400).json({ success: false, message: 'Invalid passport id' });
+
+    const { data: row, error } = await supabaseAdmin
+      .from('passport_verifications')
+      .select('id, user_id, package_id, traveler_index, verification_status, admin_review_status, image_key')
+      .eq('id', passportId)
+      .maybeSingle();
+    if (error) {
+      if (isMigrationMissing(error)) return res.status(404).json({ success: false, message: 'Passport not available yet.' });
+      throw error;
+    }
+    if (!row) return res.status(404).json({ success: false, message: 'Passport not found' });
+
+    // The package must be this agent's, and the pilgrim must have booked it.
+    const [{ data: pkg }, { data: booking }] = await Promise.all([
+      supabaseAdmin.from('packages').select('id').eq('id', row.package_id).eq('created_by', agentId).maybeSingle(),
+      supabaseAdmin.from('bookings').select('id').eq('user_id', row.user_id).eq('package_id', row.package_id).limit(1).maybeSingle(),
+    ]);
+    if (!pkg || !booking) return res.status(404).json({ success: false, message: 'Passport not found' });
+    if (!isReleasedToAgent(row)) return res.status(403).json({ success: false, message: 'This passport is still being verified by UmrahMarket.' });
+    if (!row.image_key) return res.status(404).json({ success: false, message: 'No passport image stored.' });
+
+    const url = await getPassportSignedUrl(row.image_key, 300);
+    if (!url) return res.status(503).json({ success: false, message: 'Image storage is not configured.' });
+    logger.info('Agent viewed passport image', { agentId, passportId: row.id, travelerIndex: row.traveler_index ?? 0 });
+    res.set('Cache-Control', 'no-store');
+    return res.json({ success: true, url, expiresIn: 300 });
+  } catch (err) {
+    logger.error('agent passport image failed', { error: err?.message });
+    return res.status(500).json({ success: false, message: 'Could not open the passport image' });
   }
 });
 

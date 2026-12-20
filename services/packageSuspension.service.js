@@ -16,6 +16,7 @@
 import { supabaseAdmin } from '../config/supabase.js';
 import logger from '../config/logger.js';
 import { sendBrandedEmail, escapeEmailHtml as esc } from './email.service.js';
+import { notifyProfile } from './whatsappNotify.js';
 
 export const SUSPENDED = 'Suspended';
 export const REASON_MIN = 10;
@@ -173,6 +174,7 @@ export async function suspendPackage({ packageId, reason, superadminId, send = s
 
   const agent = await loadAgent(pkg.created_by);
   const emailed = await send(suspensionEmail(agent, pkg, text), 'suspension');
+  await notifyProfile('agent_package_suspended', agent?.id, { name: agent?.first_name || 'there', package: pkg.name || 'your package', reason: text });
   return { package: data[0], emailed };
 }
 
@@ -238,7 +240,9 @@ export async function requestMoreChanges({ packageId, reason, superadminId, send
     .select(SUSPENSION_FIELDS);
   if (error) throw error;
   if (!data?.length) throw new SuspensionError(409, 'This package is not suspended.', 'NOT_SUSPENDED');
-  const emailed = await send(moreChangesEmail(await loadAgent(pkg.created_by), pkg, text), 'more changes');
+  const agent = await loadAgent(pkg.created_by);
+  const emailed = await send(moreChangesEmail(agent, pkg, text), 'more changes');
+  await notifyProfile('agent_package_suspended', agent?.id, { name: agent?.first_name || 'there', package: pkg.name || 'your package', reason: text });
   return { package: data[0], emailed };
 }
 

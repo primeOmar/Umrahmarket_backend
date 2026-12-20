@@ -73,7 +73,8 @@ export function createFakeSupabase() {
       this.filters = [];
       this.returning = false;
     }
-    select(cols = '*') {
+    select(cols = '*', opts = {}) {
+      if (opts?.count) this.countOpts = opts;
       if (this.op === 'select') this.cols = cols; else { this.returning = true; this.cols = cols; }
       return this;
     }
@@ -81,6 +82,9 @@ export function createFakeSupabase() {
     update(payload) { this.op = 'update'; this.payload = payload; return this; }
     upsert(payload, opts = {}) { this.op = 'upsert'; this.payload = payload; this.upsertOpts = opts; return this; }
     delete() { this.op = 'delete'; return this; }
+    // PostgREST or() strings are not evaluated here (no row is filtered out);
+    // tests that depend on or() semantics must seed rows accordingly.
+    or(expr) { this.orFilters = [...(this.orFilters || []), expr]; return this; }
     eq(col, val)  { this.filters.push({ op: 'eq', col, val }); return this; }
     neq(col, val) { this.filters.push({ op: 'neq', col, val }); return this; }
     in(col, val)  { this.filters.push({ op: 'in', col, val }); return this; }
@@ -131,6 +135,8 @@ export function createFakeSupabase() {
         }
         if (this.rangeArgs) out = out.slice(this.rangeArgs[0], this.rangeArgs[1] + 1);
         if (this.limitN != null) out = out.slice(0, this.limitN);
+        // select(cols, { count: 'exact', head: true }) → count only.
+        if (this.countOpts) return { data: this.countOpts.head ? null : out, error: null, count: out.length };
         return this.shape(out);
       }
 

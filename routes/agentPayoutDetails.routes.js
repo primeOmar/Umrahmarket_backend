@@ -17,6 +17,7 @@ import rateLimit from 'express-rate-limit';
 import { requireAuth } from '../middleware/auth.middleware.js';
 import { supabaseAdmin } from '../config/supabase.js';
 import logger from '../config/logger.js';
+import { notifyProfile, notifyAdmins } from '../services/whatsappNotify.js';
 import {
   PayoutDetailsError, listPayoutBanks, validateBank, validateMpesa,
   getAgentPayoutDetails, saveAgentPayoutDetail,
@@ -85,6 +86,10 @@ const saveHandler = (method) => async (req, res) => {
         agentId: req.user.id, method, last4: (method === 'bank' ? input.accountNumber : input.number).slice(-4),
         ip: clientIp(req), userAgent: req.get('user-agent') || 'unknown',
       });
+      notifyAdmins('admin_action_required', {
+        item: method === 'bank' ? 'New bank details' : 'New M-Pesa payout details',
+        details: `${req.user.company_name || [req.user.first_name, req.user.last_name].filter(Boolean).join(' ') || 'An agent'} submitted payout details for approval.`,
+      });
     }
     return res.json({
       success: true, changed, data: detail,
@@ -136,6 +141,7 @@ payoutDetailsAdminRouter.post('/:id/approve', limiter(60_000, 20, 'Too many appr
   try {
     const data = await approveSubmission(id, req.superadmin?.id, req.body?.expectedUpdatedAt);
     await audit(req, 'PAYOUT_DETAILS_APPROVED', id, `${data.method} ${data.method === 'bank' ? data.accountNumber : data.number}`);
+    notifyProfile('agent_payout_details_approved', data.agentId, { name: data.agentName || 'there', method: data.method === 'bank' ? 'Bank account' : 'M-Pesa' });
     return res.json({ success: true, data, message: 'Approved. Payouts will now go to these details.' });
   } catch (err) {
     await audit(req, 'PAYOUT_DETAILS_APPROVED', id, '', 'failed', err?.message || '');
@@ -149,6 +155,9 @@ payoutDetailsAdminRouter.post('/:id/reject', limiter(60_000, 20, 'Too many reque
   try {
     const data = await rejectSubmission(id, req.superadmin?.id, req.body?.reason, req.body?.expectedUpdatedAt);
     await audit(req, 'PAYOUT_DETAILS_REJECTED', id, data.rejectionReason || '');
+    notifyProfile('agent_payout_details_rejected', data.agentId, {
+      name: data.agentName || 'there', method: data.method === 'bank' ? 'Bank account' : 'M-Pesa', reason: data.rejectionReason || 'Please check the details.',
+    });
     return res.json({ success: true, data, message: 'Rejected. The agent will see your reason and can resubmit.' });
   } catch (err) { return sendError(res, err, 'Could not reject payout details'); }
 });

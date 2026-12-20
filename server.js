@@ -23,6 +23,8 @@ import agentPayoutDetailsRoutes, { payoutDetailsAdminRouter } from './routes/age
 import { startSafaricomPayoutJob } from './jobs/safaricomPayout.job.js';
 import depositPlansRoutes, { depositPlansAdminRouter, depositPlanMpesaCallback } from './routes/depositPlans.routes.js';
 import faqsRoutes, { faqsAdminRouter } from './routes/faqs.routes.js';
+import passportReviewRoutes from './routes/passportReview.routes.js';
+import notificationsRoutes from './routes/notifications.routes.js';
 import { startDepositPlansJob } from './jobs/depositPlans.job.js';
 import accountingRoutes from './routes/agent_accounting_route.js';
 import bookingsRouter from './routes/bookings.routes.js';
@@ -43,6 +45,7 @@ import { startTaskReminderJob } from './jobs/taskReminder.job.js';
 import { startPackageActivationJob } from './jobs/packageActivation.job.js';
 import { startAgentPackageReminderJob } from './jobs/agentPackageReminder.job.js';
 import { publicWhatsappRoutes } from './routes/whatsappRoutes.js';
+import { startWhatsAppTemplateSync } from './services/whatsappTemplateSetup.service.js';
 import savingsRoutes from './routes/savings.routes.js';
 import savingsAdminRoutes from './routes/savings.admin.routes.js';
 import { authenticateSuperadmin } from './routes/superadmin_routes.js';
@@ -271,6 +274,8 @@ app.use('/api/superadmin/payments/providers', authenticateSuperadmin, providersA
 app.use('/api/superadmin/payout-details', authenticateSuperadmin, payoutDetailsAdminRouter);
 app.use('/api/superadmin/deposit-plans', authenticateSuperadmin, depositPlansAdminRouter);
 app.use('/api/superadmin/faqs', authenticateSuperadmin, faqsAdminRouter);
+app.use('/api/superadmin/passports', authenticateSuperadmin, passportReviewRoutes);
+app.use('/api/notifications', notificationsRoutes);
 app.use('/api/superadmin', superadminRoutes);
 app.use('/api/savings', savingsRoutes);
 app.use('/api/resources', resourcesRoutes);
@@ -426,6 +431,7 @@ const server = app.listen(PORT, '0.0.0.0', async () => {
   startSavingsReconcileJob();
   startSafaricomPayoutJob();   // no-op unless SAFARICOM_AUTO_PAYOUTS_ENABLED=true
   startDepositPlansJob();      // deposit-plan reconcile (5 min) + overdue/reminders (daily 09:00 EAT)
+  startWhatsAppTemplateSync(); // loads dashboard-created template SIDs; re-checks ones in WhatsApp review (5 min)
 
   logger.info('✅ Server is ready', {
     port: PORT,

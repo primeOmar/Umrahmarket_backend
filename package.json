@@ -15,7 +15,10 @@
     "lint": "eslint .",
     "security-check": "npm audit && snyk test",
     "test:documents": "node --test --experimental-test-module-mocks \"tests/documents/*.test.mjs\"",
-    "test:faqs": "node --test --experimental-test-module-mocks \"tests/faqs/*.test.mjs\""
+    "test:faqs": "node --test --experimental-test-module-mocks \"tests/faqs/*.test.mjs\"",
+    "test:passports": "node --test --experimental-test-module-mocks \"tests/passports/*.test.mjs\"",
+    "test:whatsapp": "node --test --experimental-test-module-mocks \"tests/whatsapp/*.test.mjs\"",
+    "whatsapp:templates": "node scripts/whatsapp/setupTemplates.mjs"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1006.0",

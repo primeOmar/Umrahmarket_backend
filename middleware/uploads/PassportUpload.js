@@ -12,7 +12,8 @@
  *   - uploadPassportBuffer — async helper: store a validated buffer in R2 (private)
  */
 import multer from 'multer';
-import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
+import { S3Client, PutObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { fileTypeFromBuffer } from 'file-type';
 import crypto from 'crypto';
 import logger, { logFileUpload, logSuspiciousActivity } from '../../config/logger.js';
@@ -144,4 +145,13 @@ export async function uploadFacePhotoBuffer({ buffer, mime, ext, userId, package
   return { key, url: `${PUBLIC_URL}/${key}` };
 }
 
-export default { parsePassportImage, validatePassportFile, uploadPassportBuffer, uploadFacePhotoBuffer };
+/**
+ * Short-lived link to a PRIVATE passport scan (pilgrim, superadmin, or the
+ * agent once the passport is released). Returns null without a key/bucket.
+ */
+export async function getPassportSignedUrl(key, expiresIn = 300) {
+  if (!key || !BUCKET) return null;
+  return getSignedUrl(R2, new GetObjectCommand({ Bucket: BUCKET, Key: key }), { expiresIn });
+}
+
+export default { parsePassportImage, validatePassportFile, uploadPassportBuffer, uploadFacePhotoBuffer, getPassportSignedUrl };

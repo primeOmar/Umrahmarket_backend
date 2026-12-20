@@ -27,7 +27,10 @@ import {
   getPassportStatusBatch,
   getFacePhotoStatus,
   saveFacePhoto,
+  getMyPassports,
+  getMyPassportImage,
 } from '../controllers/passport.controller.js';
+import { param } from 'express-validator';
 
 const router = express.Router();
 
@@ -134,6 +137,22 @@ router.post(
   body('travelerIndex').optional({ values: 'falsy' }).isInt({ min: 0, max: 29 }).withMessage('travelerIndex must be between 0 and 29'),
   handleValidationErrors,
   saveFacePhoto,
+);
+
+// ── GET /api/passport/mine ────────────────────────────────────────────────────
+// The pilgrim's own passports (every booking, every traveler) with a clear
+// status: failed / awaiting approval / approved and shared with the agent.
+router.get('/mine', requireAuth, getMyPassports);
+
+// ── GET /api/passport/mine/:id/image ─────────────────────────────────────────
+// Short-lived (5 min) link to the pilgrim's own private passport scan.
+router.get(
+  '/mine/:id/image',
+  requireAuth,
+  // ids are UUIDs today; accept any short id-safe token so a schema change can't lock pilgrims out.
+  param('id').matches(/^[0-9A-Za-z-]{1,64}$/).withMessage('Invalid passport id'),
+  handleValidationErrors,
+  getMyPassportImage,
 );
 
 export default router;

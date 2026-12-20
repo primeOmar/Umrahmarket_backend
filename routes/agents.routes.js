@@ -13,6 +13,7 @@ import { notExpiredFilter } from '../utils/packageExpiry.js';
 import { S3Client, GetObjectCommand, ListObjectsV2Command } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { supabaseAdmin as supabase } from '../config/supabase.js';
+import { publicList, publicMapsUrl, publicText } from '../lib/agentPublicProfile.js';
 
 const router = express.Router();
 
@@ -92,7 +93,7 @@ router.get('/', async (req, res) => {
   try {
     const { data: agents, error } = await supabase
       .from('profiles')
-      .select('id, first_name, last_name, company_name, verification_status, approved, agent_number, office_maps_url, created_at, bio, logo_url, years_experience, specialties, website_url')
+      .select('id, first_name, last_name, company_name, verification_status, approved, agent_number, office_maps_url, created_at, bio, logo_url, years_experience, specialties')
       .eq('role', 'agent');
 
     if (error) throw error;
@@ -116,18 +117,17 @@ router.get('/', async (req, res) => {
 
     const result = agents.map((a) => ({
       id: a.id,
-      businessName: a.company_name,
+      businessName: publicText(a.company_name),
       firstName: a.first_name,
       lastName: a.last_name,
       verificationStatus: a.verification_status,
       approved: a.approved,
       agentNumber: a.agent_number,
-      officeMapsUrl: a.office_maps_url,
-      bio: a.bio,
+      officeMapsUrl: publicMapsUrl(a.office_maps_url),
+      bio: publicText(a.bio),
       logoUrl: a.logo_url,
       yearsExperience: a.years_experience,
-      specialties: a.specialties || [],
-      websiteUrl: a.website_url,
+      specialties: publicList(a.specialties),
       packageCount: countMap[a.id] || 0,
     }));
 
@@ -146,7 +146,7 @@ router.get('/:id', async (req, res) => {
 
     const { data: agent, error } = await supabase
       .from('profiles')
-      .select('id, first_name, last_name, company_name, verification_status, approved, agent_number, office_maps_url, created_at, bio, logo_url, years_experience, specialties, website_url')
+      .select('id, first_name, last_name, company_name, verification_status, approved, agent_number, office_maps_url, created_at, bio, logo_url, years_experience, specialties')
       .eq('id', id)
       .eq('role', 'agent')
       .maybeSingle();
@@ -171,18 +171,17 @@ router.get('/:id', async (req, res) => {
       success: true,
       agent: {
         id: agent.id,
-        businessName: agent.company_name,
+        businessName: publicText(agent.company_name),
         firstName: agent.first_name,
         lastName: agent.last_name,
         verificationStatus: agent.verification_status,
         approved: agent.approved,
         agentNumber: agent.agent_number,
-        officeMapsUrl: agent.office_maps_url,
-        bio: agent.bio,
+        officeMapsUrl: publicMapsUrl(agent.office_maps_url),
+        bio: publicText(agent.bio),
         logoUrl: agent.logo_url,
         yearsExperience: agent.years_experience,
-        specialties: agent.specialties || [],
-        websiteUrl: agent.website_url,
+        specialties: publicList(agent.specialties),
         officePhotos,
         memberSince: agent.created_at ? new Date(agent.created_at).getFullYear() : null,
         packages: (packages || []).map((p) => ({

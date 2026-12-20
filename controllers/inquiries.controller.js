@@ -1,3 +1,4 @@
+import { resolveTemplateSid } from '../services/whatsappTemplateSids.js';
 import jwt from 'jsonwebtoken';
 import { supabaseAdmin as supabase } from '../config/supabase.js';
 import logger from '../config/logger.js';
@@ -420,7 +421,7 @@ export const respond = async (req, res) => {
 // TWILIO_TEMPLATE_CUSTOM_REQUEST_REPLY_SID. Email always attempts to send
 // regardless of WhatsApp template availability.
 async function notifyGuestOfReply({ ref, whatsapp, email, agentName, decline, message, price }) {
-  const templateSid = process.env.TWILIO_TEMPLATE_CUSTOM_REQUEST_REPLY_SID;
+  const templateSid = resolveTemplateSid('TWILIO_TEMPLATE_CUSTOM_REQUEST_REPLY_SID');
   if (whatsapp && templateSid) {
     const summary = decline
       ? `${agentName} isn't able to take on your request this time. Other agents may still respond.`
@@ -444,7 +445,7 @@ async function notifyClientOfReply({ requestId, requestRef, clientId, agentName,
   const phone = profile?.phone;
   if (!phone) return;
 
-  const templateSid = process.env.TWILIO_TEMPLATE_CUSTOM_REQUEST_REPLY_SID;
+  const templateSid = resolveTemplateSid('TWILIO_TEMPLATE_CUSTOM_REQUEST_REPLY_SID');
   if (!templateSid) {
     logger.warn('Client custom request reply: TWILIO_TEMPLATE_CUSTOM_REQUEST_REPLY_SID not set — WhatsApp notification skipped.');
     return;

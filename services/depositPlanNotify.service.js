@@ -8,6 +8,7 @@
 //   WHATSAPP_TEMPLATE_DEPOSIT_REMINDER   {{1}} name {{2}} package {{3}} balance {{4}} deadline {{5}} link
 //   WHATSAPP_TEMPLATE_DEPOSIT_COMPLETED  {{1}} name {{2}} package {{3}} link
 // Superadmin notices go to DEPOSIT_PLAN_OPS_EMAIL (falls back to SAVINGS_OPS_EMAIL).
+import { resolveTemplateSid } from './whatsappTemplateSids.js';
 import PDFDocument from 'pdfkit';
 import fs from 'fs/promises';
 import path from 'path';
@@ -64,7 +65,7 @@ const urls = () => {
  * in WHATSAPP_TEMPLATE_AGENT_DEPOSIT_PLAN. Skipped while unset.
  */
 async function agentWhatsapp(agent, summary, link) {
-  const templateSid = process.env.WHATSAPP_TEMPLATE_AGENT_DEPOSIT_PLAN;
+  const templateSid = resolveTemplateSid('WHATSAPP_TEMPLATE_AGENT_DEPOSIT_PLAN');
   if (!templateSid || !agent?.phone || agent.whatsapp_opt_in === false) return;
   try {
     await sendWhatsAppTemplate({
@@ -120,7 +121,7 @@ async function inApp(userId, { type, title, body, data = {} }) {
 }
 
 async function whatsapp(profile, envKey, templateName, variables) {
-  const templateSid = process.env[envKey];
+  const templateSid = resolveTemplateSid(envKey);
   if (!templateSid || !profile?.phone || profile.whatsapp_opt_in === false) return;
   const clean = Object.fromEntries(Object.entries(variables).map(([k, v]) => [k, String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, 900)]));
   try {

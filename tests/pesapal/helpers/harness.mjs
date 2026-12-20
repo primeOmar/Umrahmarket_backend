@@ -247,7 +247,12 @@ mock.module(APP('services/Mpesaservice.js'), {
   },
 });
 mock.module(APP('lib/passportOcr.js'), { namedExports: { extractPassport: async () => ({}), compareWithInput: () => ({}) } });
-mock.module(APP('middleware/uploads/PassportUpload.js'), { namedExports: { uploadPassportBuffer: async () => ({}) } });
+mock.module(APP('middleware/uploads/PassportUpload.js'), {
+  namedExports: {
+    uploadPassportBuffer: async () => ({}),
+    getPassportSignedUrl: async (key, expiresIn = 300) => `https://signed.test.invalid/${key}?expires=${expiresIn}`,
+  },
+});
 mock.module(APP('services/savings.service.js'), {
   namedExports: {
     SAVINGS: {}, FRONTEND_URL: 'https://test.invalid', EXTRA_SERVICES: [],
@@ -287,6 +292,7 @@ export function makeRes() {
     json(body) { this.body = body; return this; },
     headers: {},
     setHeader(k, v) { this.headers[String(k).toLowerCase()] = v; return this; },
+    set(k, v) { return this.setHeader(k, v); },
     send(body) { this.body = body; return this; },
   };
 }

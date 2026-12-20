@@ -23,6 +23,7 @@
 //   TWILIO_STATUS_CALLBACK_URL=https://yourdomain.com/api/whatsapp/status
 //   WHATSAPP_TEMPLATE_BOOKING_CONFIRMED=HXxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 
+import { resolveTemplateSid } from './whatsappTemplateSids.js';
 import twilio from 'twilio';
 import { supabaseAdmin as supabase } from '../config/supabase.js';
 import logger from '../config/logger.js';
@@ -278,7 +279,7 @@ export async function handleStatusWebhook(body) {
  * existing confirmation-email call in the booking route.
  */
 export async function sendBookingConfirmationWhatsApp(booking) {
-  const templateSid = process.env.WHATSAPP_TEMPLATE_BOOKING_CONFIRMED;
+  const templateSid = resolveTemplateSid('WHATSAPP_TEMPLATE_BOOKING_CONFIRMED');
   if (!templateSid) {
     logger.warn('[whatsappService] WHATSAPP_TEMPLATE_BOOKING_CONFIRMED not set — skipping WhatsApp confirmation.');
     return { ok: false, error: 'Template not configured' };

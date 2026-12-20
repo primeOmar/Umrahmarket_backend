@@ -7,6 +7,7 @@ import { supabaseAdmin } from '../config/supabase.js';
 // NOTE: adjust this relative path if email.service.js lives elsewhere
 // relative to this file in your actual folder layout.
 import { sendAgentBookingNotificationEmail } from './email.service.js';
+import { notifyProfile } from './whatsappNotify.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -466,6 +467,24 @@ export async function sendBookingReceiptEmail({ paymentId, bookingId = null, for
   } else {
     console.warn('[bookingReceipt] skipped agent notification: no valid agent email on file', { paymentId, agentId });
   }
+
+  // ── WhatsApp (best-effort; skipped until the templates are approved) ──
+  const clientName = [clientProfile?.first_name, clientProfile?.last_name].filter(Boolean).join(' ') || 'A client';
+  const site = (process.env.FRONTEND_URL || 'https://www.umrahmarket.net').replace(/\/+$/, '');
+  await notifyProfile('booking_confirmed', payment.user_id, {
+    name: clientProfile?.first_name || 'there',
+    package: payment?.package?.name || 'Umrah package',
+    reference: String(payment.id).slice(0, 8).toUpperCase(),
+    amount: fmtMoney(payment.amount_kes),
+    link: `${site}/client/dashboard`,
+  }, { bookingId: booking?.id || bookingId || null });
+  await notifyProfile('agent_new_booking', agentId, {
+    name: agentProfile?.first_name || agency.name || 'there',
+    client: clientName,
+    package: payment?.package?.name || 'Umrah package',
+    travelers: String(Number(booking?.traveler_count ?? payment?.traveler_count ?? 1) || 1),
+    amount: fmtMoney(payment.amount_kes),
+  }, { bookingId: booking?.id || bookingId || null });
 
   return { success: true, recipient, messageId: info?.messageId || null };
 }

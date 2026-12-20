@@ -1,7 +1,9 @@
 /**
  * Agent self-service profile — lets a logged-in agent edit the content
  * that shows up on their PUBLIC profile (agents.routes.js / AgentDetailPage):
- * logo, bio, years of experience, specialties, website.
+ * logo, bio, years of experience, specialties, office location.
+ * No website: agencies may not send pilgrims to their own sites, and text
+ * with contact details is refused (lib/agentPublicProfile.js).
  *
  * Auth + scoping follow the same pattern as agent_documents.routes.js:
  * requireAuth, and every query is scoped to req.user.id — an agent can only
@@ -15,6 +17,7 @@ import express from 'express';
 import multer from 'multer';
 import { supabaseAdmin as supabase } from '../config/supabase.js';
 import { requireAuth } from '../middleware/auth.middleware.js';
+import { assertNoContactDetails, isGoogleMapsUrl } from '../lib/agentPublicProfile.js';
 
 const router = express.Router();
 
@@ -37,7 +40,6 @@ const EDITABLE_FIELDS = {
   bio: 'bio',
   yearsExperience: 'years_experience',
   specialties: 'specialties',
-  websiteUrl: 'website_url',
   officeMapsUrl: 'office_maps_url',
   logoUrl: 'logo_url',
 };
@@ -55,13 +57,20 @@ function toRow(body) {
       row[column] = Math.round(n);
     } else if (key === 'specialties') {
       if (!Array.isArray(body[key])) throw new Error('specialties must be an array of strings');
-      row[column] = body[key].map((s) => String(s).trim()).filter(Boolean).slice(0, 20);
+      row[column] = body[key].map((s) => String(s).trim().slice(0, 80)).filter(Boolean).slice(0, 20);
+      row[column].forEach((s) => assertNoContactDetails('Specialties', s));
     } else if (key === 'bio') {
       const bio = String(body[key] ?? '').trim();
       if (bio.length > 2000) throw new Error('bio must be 2000 characters or fewer');
+      assertNoContactDetails('Your bio', bio);
       row[column] = bio;
+    } else if (key === 'officeMapsUrl') {
+      const url = String(body[key] ?? '').trim();
+      if (url && !isGoogleMapsUrl(url)) throw new Error('Office location must be a Google Maps link (https://maps.app.goo.gl/… or https://www.google.com/maps/…).');
+      row[column] = url || null;
     } else {
       row[column] = body[key] === null ? null : String(body[key]).trim();
+      if (key === 'companyName') assertNoContactDetails('Your company name', row[column]);
     }
   }
   return row;
@@ -74,7 +83,7 @@ router.get('/me/profile', requireAuth, async (req, res) => {
   try {
     const { data: agent, error } = await supabase
       .from('profiles')
-      .select('id, first_name, last_name, company_name, verification_status, approved, agent_number, office_maps_url, bio, logo_url, years_experience, specialties, website_url, created_at')
+      .select('id, first_name, last_name, company_name, verification_status, approved, agent_number, office_maps_url, bio, logo_url, years_experience, specialties, created_at')
       .eq('id', req.user.id)
       .eq('role', 'agent')
       .maybeSingle();
@@ -97,7 +106,6 @@ router.get('/me/profile', requireAuth, async (req, res) => {
         logoUrl: agent.logo_url,
         yearsExperience: agent.years_experience,
         specialties: agent.specialties || [],
-        websiteUrl: agent.website_url,
         memberSince: agent.created_at ? new Date(agent.created_at).getFullYear() : null,
       },
     });
@@ -128,7 +136,7 @@ router.put('/me/profile', requireAuth, async (req, res) => {
       .update(row)
       .eq('id', req.user.id)
       .eq('role', 'agent')
-      .select('id, company_name, bio, logo_url, years_experience, specialties, website_url, office_maps_url')
+      .select('id, company_name, bio, logo_url, years_experience, specialties, office_maps_url')
       .maybeSingle();
 
     if (error) throw error;
@@ -142,7 +150,6 @@ router.put('/me/profile', requireAuth, async (req, res) => {
         logoUrl: updated.logo_url,
         yearsExperience: updated.years_experience,
         specialties: updated.specialties || [],
-        websiteUrl: updated.website_url,
         officeMapsUrl: updated.office_maps_url,
       },
     });

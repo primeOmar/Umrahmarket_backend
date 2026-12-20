@@ -1,3 +1,4 @@
+import { resolveTemplateSid } from './whatsappTemplateSids.js';
 import twilio from 'twilio';
 import nodemailer from 'nodemailer';
 import logger from '../config/logger.js';
@@ -31,6 +32,7 @@ const toWhatsAppNumber = (phone) => {
 };
 
 const sendWhatsApp = async (phone, contentSid, variables) => {
+  if (!contentSid) return { sent: false, reason: 'template_not_configured' };
   const to = toWhatsAppNumber(phone);
   if (!to) {
     logger.warn('Skipping WhatsApp notification — agent has no phone on file', { variables });
@@ -95,7 +97,7 @@ const sendVerificationEmail = async (to, firstName, isFollowUp) => {
  * WhatsApp content template with two variables: {1: name, 2: taskTitle}.
  */
 export const sendTaskAssignedWhatsApp = async (phone, fullNameOrUsername, taskTitle) => {
-  const contentSid = String(process.env.TWILIO_TEMPLATE_TASK_ASSIGNED_SID || '').trim();
+  const contentSid = resolveTemplateSid('TWILIO_TEMPLATE_TASK_ASSIGNED_SID') || '';
   if (!/^HX[0-9a-f]{32}$/i.test(contentSid)) {
     logger.warn('[taskWhatsApp] TWILIO_TEMPLATE_TASK_ASSIGNED_SID missing/invalid (must be an approved HX… content SID)');
     return { sent: false, reason: 'template_not_configured' };
@@ -116,7 +118,7 @@ export const sendTaskAssignedWhatsApp = async (phone, fullNameOrUsername, taskTi
 export const notifyNewAgent = async ({ id, firstName, email, phone }, supabaseAdmin) => {
   try {
     await Promise.all([
-      sendWhatsApp(phone, process.env.TWILIO_TEMPLATE_WELCOME_SID, { 1: firstName }),
+      sendWhatsApp(phone, resolveTemplateSid('TWILIO_TEMPLATE_WELCOME_SID'), { 1: firstName }),
       sendVerificationEmail(email, firstName, false),
     ]);
 
@@ -140,7 +142,7 @@ export const notifyNewAgent = async ({ id, firstName, email, phone }, supabaseAd
 export const sendVerificationReminder = async ({ id, firstName, email, phone, reminder_count }, supabaseAdmin) => {
   try {
     await Promise.all([
-      sendWhatsApp(phone, process.env.TWILIO_TEMPLATE_REMINDER_SID, { 1: firstName }),
+      sendWhatsApp(phone, resolveTemplateSid('TWILIO_TEMPLATE_REMINDER_SID'), { 1: firstName }),
       sendVerificationEmail(email, firstName, true),
     ]);
 

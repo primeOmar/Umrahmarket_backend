@@ -1,3 +1,7 @@
+import { resolveTemplateSid, refreshTemplateSids, storedTemplate, templateSidInfo } from '../services/whatsappTemplateSids.js';
+import {
+  SetupError, setupSettings, setUpTemplate, setUpMissing, submitTemplate, checkTemplate, recreateTemplate, fetchApproval,
+} from '../services/whatsappTemplateSetup.service.js';
 import express from 'express';
 import twilio from 'twilio';
 import { supabaseAdmin as supabase } from '../config/supabase.js';
@@ -9,6 +13,7 @@ import {
   getWhatsAppConfigStatus,
   verifyTwilioAccount,
 } from '../services/whatsappService.js';
+import { TEMPLATES, usesMedia } from '../services/whatsappTemplates.catalog.js';
 import {
   resolveReminderRecipients,
   sendAgentPackageReminders,
@@ -93,15 +98,140 @@ router.get('/templates', async (_req, res) => {
     const contents = await client.content.v1.contents.list({ limit: 100 });
     const templates = contents.map((c) => {
       const t = c.types || {};
-      const body = t['twilio/text']?.body || t['twilio/quick-reply']?.body || t['twilio/call-to-action']?.body || t['twilio/card']?.title || '';
-      const vars = [...new Set([...body.matchAll(/\{\{\s*(\d+)\s*\}\}/g)].map((m) => m[1]))].sort((a, b) => a - b);
-      return { sid: c.sid, name: c.friendlyName, body, variables: vars };
+      const body = t['twilio/text']?.body || t['twilio/quick-reply']?.body || t['twilio/call-to-action']?.body || t['twilio/card']?.title || t['twilio/media']?.body || '';
+      // Variables can also sit in a card's image URL or button URL, so scan everything.
+      const vars = [...new Set([...JSON.stringify(t).matchAll(/\{\{\s*(\d+)\s*\}\}/g)].map((m) => m[1]))].sort((a, b) => a - b);
+      const def = CATALOG_BY_NAME.get(c.friendlyName);
+      return {
+        sid: c.sid, name: c.friendlyName, body, variables: vars,
+        type: Object.keys(t)[0] || null,
+        // Names for each {{n}} when the template is one of ours (helps the compose form).
+        variableNames: def ? Object.fromEntries(def.vars.map((v, i) => [String(i + 1), v])) : null,
+        audience: def?.audience || null,
+        category: def?.category || null,
+        hasImage: def ? usesMedia(def) : !!t['twilio/card']?.media?.length || !!t['twilio/media'],
+      };
     });
     res.json({ success: true, templates });
   } catch (err) {
     logger.error('[whatsapp] list templates failed', { error: err.message });
     res.status(500).json({ success: false, message: 'Could not load templates from Twilio' });
   }
+});
+
+const CATALOG_BY_NAME = new Map(TEMPLATES.map((t) => [t.key, t]));
+const SID_RE = /^HX[0-9a-f]{32}$/i;
+
+// GET /whatsapp/catalog?check=1 — every template UmrahMarket uses: which
+// Content SID is used (Render env var, or one set up from the dashboard), and
+// (check=1) its live WhatsApp approval status. Dashboard rows are saved.
+router.get('/catalog', async (req, res) => {
+  await refreshTemplateSids();
+  const settings = setupSettings();
+  const rows = TEMPLATES.map((t) => {
+    const envSid = String(process.env[t.envVar] || '').trim();
+    const stored = storedTemplate(t.key);
+    const { sid, source } = templateSidInfo(t.key);
+    return {
+      key: t.key, audience: t.audience, category: t.category, envVar: t.envVar,
+      description: t.description, usedBy: t.usedBy, vars: t.vars, existing: !!t.existing,
+      hasImage: usesMedia(t),
+      preview: (() => { const d = Object.values(t.types({ site: 'https://www.umrahmarket.net', media: '[image]' }))[0]; return { body: d.body || d.title, footer: d.subtitle || null, buttons: (d.actions || []).map((a) => a.title) }; })(),
+      // sidSet: a SID is in use for sending right now.
+      sidSet: !!sid, sid, source,
+      envSid: SID_RE.test(envSid) ? envSid : null,
+      dashboard: stored ? {
+        sid: stored.content_sid, status: stored.approval_status, reason: stored.rejection_reason || null,
+        version: stored.version || 1, submittedAt: stored.submitted_at || null, checkedAt: stored.checked_at || null,
+      } : null,
+      // Status of the copy being sent; a Render SID's status is only known after check=1.
+      approval: stored && (source !== 'env' || sid === stored.content_sid)
+        ? { status: stored.approval_status, reason: stored.rejection_reason || null } : null,
+      // Image templates can't be created until the media settings exist.
+      canCreate: settings.twilioReady && (!usesMedia(t) || settings.mediaReady),
+    };
+  });
+  if (req.query.check === '1' && settings.twilioReady) {
+    await Promise.all(rows.map(async (r) => {
+      const checkSid = r.dashboard?.sid || r.sid;
+      if (!checkSid) return;
+      try {
+        if (r.dashboard) {
+          const { row } = await checkTemplate(r.key);
+          r.dashboard = { ...r.dashboard, status: row.approval_status, reason: row.rejection_reason || null, checkedAt: row.checked_at };
+          // Approved just now: it starts being used straight away.
+          Object.assign(r, (({ sid, source }) => ({ sid, source, sidSet: !!sid }))(templateSidInfo(r.key)));
+        }
+        r.approval = r.source === 'env' && r.envSid !== r.dashboard?.sid
+          ? await fetchApproval(r.envSid)
+          : r.dashboard ? { status: r.dashboard.status, reason: r.dashboard.reason } : await fetchApproval(checkSid);
+      } catch (err) { r.approval = { status: 'error', reason: err.message }; }
+    }));
+  }
+  const counts = {
+    total: rows.length,
+    configured: rows.filter((r) => r.sidSet).length,
+    inReview: rows.filter((r) => !r.sidSet && ['pending', 'received'].includes(String(r.dashboard?.status || '').toLowerCase())).length,
+    missing: rows.filter((r) => !r.sidSet && !r.dashboard).length,
+  };
+  res.json({
+    success: true, counts, templates: rows,
+    setup: { twilioReady: settings.twilioReady, mediaReady: settings.mediaReady, site: settings.site, media: settings.media || null, sampleImage: settings.sampleImage || null },
+  });
+});
+
+const setupFail = (res, err, what) => {
+  const status = err instanceof SetupError ? err.status : 500;
+  if (status >= 500) logger.error(`[whatsapp] ${what} failed`, { error: err.message });
+  res.status(status).json({ success: false, message: status === 500 ? `Could not ${what}` : err.message });
+};
+const byWho = (req) => req.superadmin?.id || req.superadmin?.email || null;
+const rowOut = (row) => ({ sid: row.content_sid, status: row.approval_status, reason: row.rejection_reason || null, version: row.version || 1 });
+
+// POST /whatsapp/catalog/setup-missing { audience?, submit? = true }
+// Creates in Twilio and submits every template with no SID yet.
+router.post('/catalog/setup-missing', async (req, res) => {
+  try {
+    const { audience = null, submit = true } = req.body || {};
+    if (audience && !['client', 'agent', 'admin'].includes(audience)) return res.status(400).json({ success: false, message: 'Unknown audience' });
+    const results = await setUpMissing({ audience, submit: submit !== false, by: byWho(req) });
+    const count = (k) => results.filter((r) => r.result === k).length;
+    res.json({ success: true, results, created: count('created'), linked: count('linked'), failed: count('failed'), skipped: count('skipped') });
+  } catch (err) { setupFail(res, err, 'set up templates'); }
+});
+
+// POST /whatsapp/catalog/:key/create { submit? = true } — create in Twilio (or link the
+// one already there by the same name), save its SID, submit to WhatsApp.
+router.post('/catalog/:key/create', async (req, res) => {
+  try {
+    const r = await setUpTemplate(req.params.key, { submit: req.body?.submit !== false, by: byWho(req) });
+    res.json({ success: true, action: r.action, template: rowOut(r.row) });
+  } catch (err) { setupFail(res, err, 'create the template'); }
+});
+
+// POST /whatsapp/catalog/:key/submit — submit a created template for WhatsApp approval.
+router.post('/catalog/:key/submit', async (req, res) => {
+  try {
+    const r = await submitTemplate(req.params.key, { by: byWho(req) });
+    res.json({ success: true, template: rowOut(r.row) });
+  } catch (err) { setupFail(res, err, 'submit the template'); }
+});
+
+// POST /whatsapp/catalog/:key/check — refresh its WhatsApp approval status.
+router.post('/catalog/:key/check', async (req, res) => {
+  try {
+    const r = await checkTemplate(req.params.key, { by: byWho(req) });
+    res.json({ success: true, template: rowOut(r.row) });
+  } catch (err) { setupFail(res, err, 'check the template'); }
+});
+
+// POST /whatsapp/catalog/:key/recreate — replace a rejected / unapproved copy with
+// the catalog's current wording under a new name, and submit it.
+router.post('/catalog/:key/recreate', async (req, res) => {
+  try {
+    const r = await recreateTemplate(req.params.key, { submit: req.body?.submit !== false, by: byWho(req) });
+    res.json({ success: true, action: r.action, template: rowOut(r.row) });
+  } catch (err) { setupFail(res, err, 're-create the template'); }
 });
 
 // GET /whatsapp/audience — counts shown in the compose UI
@@ -124,7 +254,7 @@ router.get('/audience', async (_req, res) => {
       agents,
       clients,
       agentsWithoutPackages: withoutPackages.length,
-      reminderTemplateConfigured: !!process.env.TWILIO_TEMPLATE_AGENT_PACKAGE_REMINDER_SID,
+      reminderTemplateConfigured: !!resolveTemplateSid('TWILIO_TEMPLATE_AGENT_PACKAGE_REMINDER_SID'),
     });
   } catch (err) {
     logger.error('[whatsapp] audience failed', { error: err.message });
@@ -321,6 +451,52 @@ publicRouter.post('/status', express.urlencoded({ extended: false }), async (req
     logger.error('[whatsapp] status webhook failed', { error: err.message });
   }
   res.sendStatus(200);
+});
+
+// POST /api/whatsapp/inbound — messages people send TO our WhatsApp number.
+// Set this as the sender's "A message comes in" webhook in Twilio, and the same
+// URL in TWILIO_INBOUND_WEBHOOK_URL (used to verify Twilio's signature).
+//   STOP / UNSUBSCRIBE / ACHA  → profiles.whatsapp_opt_in = false (no more WhatsApp)
+//   START / SUBSCRIBE          → profiles.whatsapp_opt_in = true
+// Anything else: a short auto-reply pointing to the website chat.
+const STOP_RE = /^\s*(stop|stop offers|stop promotions|unsubscribe|opt ?out|acha|sitaki)\s*[.!]?\s*$/i;
+const START_RE = /^\s*(start|subscribe|opt ?in|anza)\s*[.!]?\s*$/i;
+
+export function phoneVariants(raw) {
+  const e164 = toE164Kenya(String(raw || '').replace(/^whatsapp:/i, ''));
+  if (!e164) return [];
+  const digits = e164.slice(1);
+  const out = new Set([e164, digits]);
+  if (digits.startsWith('254')) { out.add(`0${digits.slice(3)}`); out.add(digits.slice(3)); }
+  return [...out];
+}
+
+const twiml = (text) => `<?xml version="1.0" encoding="UTF-8"?><Response>${text ? `<Message>${String(text).replace(/[<>&]/g, '')}</Message>` : ''}</Response>`;
+
+publicRouter.post('/inbound', express.urlencoded({ extended: false }), async (req, res) => {
+  const url = process.env.TWILIO_INBOUND_WEBHOOK_URL;
+  if (!url || !process.env.TWILIO_AUTH_TOKEN) return res.sendStatus(503);
+  const valid = twilio.validateRequest(process.env.TWILIO_AUTH_TOKEN, req.get('X-Twilio-Signature') || '', url, req.body || {});
+  if (!valid) return res.sendStatus(403);
+
+  const text = String(req.body?.ButtonPayload || req.body?.ButtonText || req.body?.Body || '').trim();
+  const variants = phoneVariants(req.body?.From);
+  res.type('text/xml');
+  try {
+    if (variants.length && (STOP_RE.test(text) || START_RE.test(text))) {
+      const optIn = START_RE.test(text);
+      const { error } = await supabase.from('profiles').update({ whatsapp_opt_in: optIn }).in('phone', variants);
+      if (error) throw error;
+      logger.info('[whatsapp] opt-in changed by reply', { optIn, from: variants[0]?.replace(/\d{4}$/, '****') });
+      return res.send(twiml(optIn
+        ? 'You will receive UmrahMarket WhatsApp updates again. Reply STOP at any time to stop.'
+        : 'Done. You will not receive UmrahMarket WhatsApp messages any more. Reply START to turn them back on.'));
+    }
+    return res.send(twiml('Thank you for your message. For help, chat with our team at https://www.umrahmarket.net or see answers at https://www.umrahmarket.net/faq'));
+  } catch (err) {
+    logger.error('[whatsapp] inbound handling failed', { error: err.message });
+    return res.send(twiml(''));
+  }
 });
 
 export default router;

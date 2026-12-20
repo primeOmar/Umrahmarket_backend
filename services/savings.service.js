@@ -16,6 +16,7 @@
 //   WHATSAPP_TEMPLATE_SAVINGS_GOAL_REACHED       HX…
 //   WHATSAPP_TEMPLATE_SAVINGS_REDEEMED           HX…
 
+import { resolveTemplateSid } from './whatsappTemplateSids.js';
 import PDFDocument from 'pdfkit';
 import fs from 'fs/promises';
 import path from 'path';
@@ -251,7 +252,7 @@ export async function createNotification(userId, { type, title, body, data = {} 
 
 // ── WhatsApp (approved templates only — see docs/LIPA_MDOGO_MDOGO.md) ───────
 async function sendSavingsWhatsApp({ profile, userId, envKey, templateName, variables }) {
-  const templateSid = process.env[envKey];
+  const templateSid = resolveTemplateSid(envKey);
   if (!templateSid) {
     logger.info(`[savings] ${envKey} not set — WhatsApp "${templateName}" skipped`);
     return { ok: false, skipped: true };

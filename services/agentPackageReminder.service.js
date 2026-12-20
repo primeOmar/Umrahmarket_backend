@@ -1,3 +1,4 @@
+import { resolveTemplateSid } from './whatsappTemplateSids.js';
 import { supabaseAdmin as supabase } from '../config/supabase.js';
 import { sendWhatsAppBroadcast } from './whatsappService.js';
 import logger from '../config/logger.js';
@@ -73,7 +74,7 @@ export async function resolveReminderRecipients({ onlyWithoutPackages = true, ig
  * Env: TWILIO_TEMPLATE_AGENT_PACKAGE_REMINDER_SID
  */
 export async function sendAgentPackageReminders({ onlyWithoutPackages = true, ignoreCooldown = false, createdBy = null } = {}) {
-  const templateSid = process.env.TWILIO_TEMPLATE_AGENT_PACKAGE_REMINDER_SID;
+  const templateSid = resolveTemplateSid('TWILIO_TEMPLATE_AGENT_PACKAGE_REMINDER_SID');
   if (!templateSid) {
     const err = new Error('TWILIO_TEMPLATE_AGENT_PACKAGE_REMINDER_SID is not set');
     err.status = 400;

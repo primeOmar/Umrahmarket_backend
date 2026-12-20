@@ -2,7 +2,10 @@ import { supabaseAdmin } from '../config/supabase.js';
 import config from '../config/security.config.js';
 import logger from '../config/logger.js';
 import { extractPassport, compareWithInput } from '../lib/passportOcr.js';
-import { uploadPassportBuffer, uploadFacePhotoBuffer } from '../middleware/uploads/PassportUpload.js';
+import { uploadPassportBuffer, uploadFacePhotoBuffer, getPassportSignedUrl } from '../middleware/uploads/PassportUpload.js';
+import {
+  notifyAfterAutoCheck, listMine, hasImage, PassportReviewError,
+} from '../services/passportReview.service.js';
 import { evaluatePassportStatusForBooking } from '../services/passportStatus.service.js';
 
 const MAX_ATTEMPTS = 3;
@@ -401,8 +404,10 @@ export const verifyPassportImage = async (req, res) => {
       await upsertVerification({
         userId, packageId, travelerIndex, status: 'expired_passport', verified: false,
         input: { passportNumber, passportCountry, passportExpiry, surname, givenNames, dateOfBirth, nationality },
-        travelDate, attempts: (existing?.attempts || 0),
+        travelDate, attempts: (existing?.attempts || 0), failureReason: validity.reason,
       });
+      // Pilgrim notification + superadmin email (never blocks the response).
+      notifyAfterAutoCheck({ userId, packageId, travelerIndex });
       return res.json({
         success: true, status: 'rejected', verified: false, canProceed: false,
         travelerIndex,
@@ -482,9 +487,12 @@ export const verifyPassportImage = async (req, res) => {
     const autoVerified = ocr.ok && ocr.confidence >= MIN_OCR_CONFIDENCE && comparison.matched;
     let status, canProceed, message;
 
+    const failureReason = autoVerified ? null
+      : (!ocr.ok || ocr.confidence < MIN_OCR_CONFIDENCE) ? 'unreadable' : 'mismatch';
+
     if (autoVerified) {
       status = 'verified'; canProceed = true;
-      message = 'Passport verified successfully.';
+      message = 'Passport passed the automatic check. Our team does a final check before it is shared with your agent.';
     } else if (attempts >= MAX_ATTEMPTS) {
       status = 'manual_review'; canProceed = true;
       message = 'We could not automatically confirm your passport. Your booking will continue and our team will verify your document manually before travel.';
@@ -498,8 +506,9 @@ export const verifyPassportImage = async (req, res) => {
     const persisted = await upsertVerification({
       userId, packageId, travelerIndex, status, verified: autoVerified,
       input: { passportNumber, passportCountry, passportExpiry, surname, givenNames, dateOfBirth, nationality },
-      ocr, comparison, stored, facePhoto, travelDate, attempts,
+      ocr, comparison, stored, facePhoto, travelDate, attempts, failureReason,
     });
+    notifyAfterAutoCheck({ userId, packageId, travelerIndex });
 
     logger.info('Passport verification attempt complete', {
       userId, packageId, travelerIndex, status, attempts,
@@ -627,8 +636,40 @@ export const getPassportStatusBatch = async (req, res) => {
   }
 };
 
+// =============================================================================
+// GET /api/passport/mine  — the pilgrim's own passports, with clear statuses
+// GET /api/passport/mine/:id/image — short-lived link to their own scan
+// =============================================================================
+export const getMyPassports = async (req, res) => {
+  try {
+    return res.json({ success: true, data: await listMine(req.userId) });
+  } catch (error) {
+    if (error instanceof PassportReviewError) return res.status(error.status).json({ success: false, code: error.code, error: error.message });
+    logger.error('getMyPassports failed', { error: error.message });
+    return res.status(500).json({ success: false, error: 'Could not load your passports.' });
+  }
+};
+
+export const getMyPassportImage = async (req, res) => {
+  try {
+    const { data: row, error } = await supabaseAdmin.from('passport_verifications')
+      .select('id, user_id, image_key, passport_image_url')
+      .eq('id', req.params.id).eq('user_id', req.userId).maybeSingle();
+    if (error) throw error;
+    if (!row) return res.status(404).json({ success: false, error: 'Passport not found.' });
+    if (!hasImage(row) || !row.image_key) return res.status(404).json({ success: false, error: 'No passport image stored.' });
+    const url = await getPassportSignedUrl(row.image_key, 300);
+    if (!url) return res.status(503).json({ success: false, error: 'Image storage is not configured.' });
+    res.set('Cache-Control', 'no-store');
+    return res.json({ success: true, url, expiresIn: 300 });
+  } catch (error) {
+    logger.error('getMyPassportImage failed', { error: error.message });
+    return res.status(500).json({ success: false, error: 'Could not open the passport image.' });
+  }
+};
+
 // ── persistence helper (upsert on user_id+package_id+traveler_index) ────────
-async function upsertVerification({ userId, packageId, travelerIndex = 0, status, verified, input, ocr, comparison, stored, facePhoto, travelDate, attempts }) {
+async function upsertVerification({ userId, packageId, travelerIndex = 0, status, verified, input, ocr, comparison, stored, facePhoto, travelDate, attempts, failureReason = null }) {
   const row = {
     user_id: userId,
     package_id: packageId,
@@ -647,6 +688,15 @@ async function upsertVerification({ userId, packageId, travelerIndex = 0, status
     attempts,
     last_attempt_at: new Date().toISOString(),
     verified_at: verified ? new Date().toISOString() : null,
+    // Every new submission goes back to the superadmin and is withdrawn from
+    // the agent until approved again (sql/2026-12-19_passport_review.sql).
+    // upsertWithCompatibility drops these if that migration hasn't run yet.
+    failure_reason: failureReason,
+    admin_review_status: 'pending',
+    admin_review_note: null,
+    admin_reviewed_by: null,
+    admin_reviewed_at: null,
+    released_to_agent_at: null,
   };
   if (stored) {
     row.passport_image_url = stored.url;
@@ -1084,4 +1134,4 @@ export async function saveFacePhoto(req, res) {
   }
 }
 
-export default { checkPassportValidity, verifyPassportImage, getPassportStatus, getPassportStatusBatch, getFacePhotoStatus, saveFacePhoto };
+export default { checkPassportValidity, verifyPassportImage, getPassportStatus, getPassportStatusBatch, getFacePhotoStatus, saveFacePhoto, getMyPassports, getMyPassportImage };
