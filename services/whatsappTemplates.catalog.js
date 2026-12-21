@@ -283,6 +283,38 @@ export const TEMPLATES = [
     }),
   },
 
+  // Umrah season (Saudi Arabia pauses Umrah visas around Hajj and reopens after).
+  {
+    key: 'umrah_reopened', audience: 'client', category: 'MARKETING',
+    envVar: 'WHATSAPP_TEMPLATE_UMRAH_REOPENED',
+    vars: ['image_path', 'name', 'reopen_date', 'offer_path'],
+    samples: { image_path: 'whatsapp/sample-umrah-open.jpg', name: 'Amina', reopen_date: 'on 15 June', offer_path: 'umrah-packages-kenya' },
+    description: 'Umrah visas reopen after the Hajj pause (send before, with a date, or on the day with "today").',
+    usedBy: 'Superadmin → WhatsApp → Broadcast / campaign (when the Umrah pause ends)',
+    types: ({ site, media }) => ({
+      'twilio/card': {
+        title: 'Assalamu alaikum {{2}}, Umrah visas reopen {{3}}. Compare packages from licensed agents now and book early for the best hotels and prices.',
+        subtitle: STOP_LINE,
+        media: [`${media}/{{1}}`],
+        actions: [{ type: 'URL', title: 'See Umrah packages', url: `${site}/{{4}}` }],
+      },
+    }),
+  },
+  {
+    key: 'umrah_closing_soon', audience: 'client', category: 'MARKETING',
+    envVar: 'WHATSAPP_TEMPLATE_UMRAH_CLOSING_SOON',
+    vars: ['name', 'last_date'],
+    samples: { name: 'Amina', last_date: '20 April' },
+    description: 'Umrah visas are about to pause for the Hajj season: book and travel before the last date.',
+    usedBy: 'Superadmin → WhatsApp → Broadcast / campaign (a few weeks before the Umrah pause)',
+    types: ({ site }) => ({
+      'twilio/call-to-action': {
+        body: 'Assalamu alaikum {{1}}, Umrah visas pause for the Hajj season after {{2}}. If you hope to perform Umrah before then, book your package now while seats are still available. Reply STOP to stop offers',
+        actions: [{ type: 'URL', title: 'Book Umrah', url: `${site}/umrah-packages-kenya` }],
+      },
+    }),
+  },
+
   // ═══════════════════════════════ AGENTS ═══════════════════════════════════
   {
     key: 'agent_welcome', audience: 'agent', category: 'UTILITY', existing: true,
@@ -422,6 +454,79 @@ export const TEMPLATES = [
         subtitle: STOP_LINE,
         media: [`${media}/{{1}}`],
         actions: [{ type: 'URL', title: 'Open dashboard', url: `${site}/agent/dashboard` }],
+      },
+    }),
+  },
+
+  // ── Agent documents (automatic) ──
+  {
+    key: 'agent_document_rejected', audience: 'agent', category: 'UTILITY',
+    envVar: 'WHATSAPP_TEMPLATE_AGENT_DOCUMENT_REJECTED',
+    vars: ['name', 'document', 'reason'],
+    samples: { name: 'Hassan', document: 'Tourism Licence', reason: 'The licence on the photo has expired.' },
+    description: 'Superadmin rejected one of the agent\'s verification documents (wrong, unclear or expired).',
+    usedBy: 'routes/superadmin_routes.js → documents verify / verify-item (automatic)',
+    types: ({ site }) => ({
+      'twilio/call-to-action': {
+        body: 'Hello {{1}}, your {{2}} could not be approved. Reason: {{3}} Please upload a correct copy in your agent dashboard so we can verify your agency.',
+        actions: [{ type: 'URL', title: 'Upload documents', url: `${site}/agent/dashboard?tab=documents` }],
+      },
+    }),
+  },
+  {
+    key: 'agent_documents_fix_reminder', audience: 'agent', category: 'UTILITY',
+    envVar: 'WHATSAPP_TEMPLATE_AGENT_DOCUMENTS_FIX_REMINDER',
+    vars: ['name', 'documents'],
+    samples: { name: 'Hassan', documents: 'Tourism Licence, KRA PIN certificate' },
+    description: 'Rejected documents not replaced yet: reminder every 3 days, at most 3 times.',
+    usedBy: 'cron/verificationReminderJob.js (automatic, ENABLE_VERIFICATION_REMINDERS=true)',
+    types: ({ site }) => ({
+      'twilio/call-to-action': {
+        body: 'Hello {{1}}, we are still waiting for corrected copies of: {{2}}. Your packages cannot go live until your agency is verified, so please upload them in your agent dashboard.',
+        actions: [{ type: 'URL', title: 'Upload documents', url: `${site}/agent/dashboard?tab=documents` }],
+      },
+    }),
+  },
+  {
+    key: 'agent_verified', audience: 'agent', category: 'UTILITY',
+    envVar: 'WHATSAPP_TEMPLATE_AGENT_VERIFIED',
+    vars: ['name'],
+    samples: { name: 'Hassan' },
+    description: 'All required documents approved: the agency is verified and can publish packages.',
+    usedBy: 'routes/superadmin_routes.js → documents verify / verify-item (automatic)',
+    types: ({ site }) => ({
+      'twilio/call-to-action': {
+        body: 'Congratulations {{1}}, your agency is now verified on UmrahMarket. You can publish packages now: add them one by one, or upload many at once with batch upload.',
+        actions: [{ type: 'URL', title: 'Add packages', url: `${site}/agent/dashboard?tab=packages&batch=1` }],
+      },
+    }),
+  },
+  // ── Agent season / packages (sent by superadmin) ──
+  {
+    key: 'agent_umrah_reopened', audience: 'agent', category: 'MARKETING',
+    envVar: 'WHATSAPP_TEMPLATE_AGENT_UMRAH_REOPENED',
+    vars: ['name', 'reopen_date'],
+    samples: { name: 'Hassan', reopen_date: 'on 15 June' },
+    description: 'Umrah visas reopen after the Hajj pause: agents should upload new-season packages.',
+    usedBy: 'Superadmin → WhatsApp → Broadcast / campaign (when the Umrah pause ends)',
+    types: ({ site }) => ({
+      'twilio/call-to-action': {
+        body: 'Hello {{1}}, Umrah visas reopen {{2}} and pilgrims start booking right away. Upload your new Umrah packages now; with batch upload you can add them all at once. Reply STOP to stop these updates',
+        actions: [{ type: 'URL', title: 'Batch upload', url: `${site}/agent/dashboard?tab=packages&batch=1` }],
+      },
+    }),
+  },
+  {
+    key: 'agent_season_packages', audience: 'agent', category: 'MARKETING',
+    envVar: 'WHATSAPP_TEMPLATE_AGENT_SEASON_PACKAGES',
+    vars: ['name', 'season'],
+    samples: { name: 'Hassan', season: 'Ramadan 2027' },
+    description: 'Ask agents to upload packages for a season (Ramadan, December holidays, Hajj).',
+    usedBy: 'Superadmin → WhatsApp → Broadcast / campaign',
+    types: ({ site }) => ({
+      'twilio/call-to-action': {
+        body: 'Hello {{1}}, pilgrims are already searching for {{2}} packages on UmrahMarket. Add yours today; batch upload lets you add all of them at once from one form. Reply STOP to stop these updates',
+        actions: [{ type: 'URL', title: 'Batch upload', url: `${site}/agent/dashboard?tab=packages&batch=1` }],
       },
     }),
   },

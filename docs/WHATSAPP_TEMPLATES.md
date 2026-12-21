@@ -132,13 +132,24 @@ Every card has an image, a short text, one button that opens umrahmarket.net, an
 | promo_lipa_mdogo | WHATSAPP_TEMPLATE_PROMO_LIPA_MDOGO | image_path, name, weekly_amount |
 | promo_finish_booking | WHATSAPP_TEMPLATE_PROMO_FINISH_BOOKING | image_path, name, package, package_path |
 | promo_guide_article | WHATSAPP_TEMPLATE_PROMO_GUIDE_ARTICLE | image_path, name, title, article_path |
+| umrah_reopened | WHATSAPP_TEMPLATE_UMRAH_REOPENED | image_path, name, reopen_date ("on 15 June" or "today"), offer_path |
+
+### Clients: Umrah season (MARKETING, sent from Broadcast or a campaign)
+
+| Key | Render variable | Variables | When to send |
+|---|---|---|---|
+| umrah_reopened (card, above) | WHATSAPP_TEMPLATE_UMRAH_REOPENED | image_path, name, reopen_date, offer_path | Before the Hajj pause ends (with the date) and on the day ("today") |
+| umrah_closing_soon | WHATSAPP_TEMPLATE_UMRAH_CLOSING_SOON | name, last_date | A few weeks before Umrah visas pause for Hajj |
 
 ### Agents
 
 | Key | Category | Render variable | Variables | Sent when |
 |---|---|---|---|---|
-| agent_welcome ★ | UTILITY | TWILIO_TEMPLATE_WELCOME_SID | name | The agent is verified |
-| agent_documents_reminder ★ | UTILITY | TWILIO_TEMPLATE_REMINDER_SID | name | Documents are missing |
+| agent_welcome ★ | UTILITY | TWILIO_TEMPLATE_WELCOME_SID | name | The agent signs up (asks for documents) |
+| agent_documents_reminder ★ | UTILITY | TWILIO_TEMPLATE_REMINDER_SID | name | No documents 48h after signup, then every 48h, at most 5 times (needs ENABLE_VERIFICATION_REMINDERS=true) |
+| agent_document_rejected | UTILITY | WHATSAPP_TEMPLATE_AGENT_DOCUMENT_REJECTED | name, document, reason | Automatic: a superadmin rejects a document (the review notes are the reason) |
+| agent_documents_fix_reminder | UTILITY | WHATSAPP_TEMPLATE_AGENT_DOCUMENTS_FIX_REMINDER | name, documents | Automatic: rejected documents not replaced; daily 10:00 check, every 3 days, at most 3 times (needs ENABLE_VERIFICATION_REMINDERS=true) |
+| agent_verified | UTILITY | WHATSAPP_TEMPLATE_AGENT_VERIFIED | name | Automatic: every required document is approved |
 | agent_new_booking | UTILITY | WHATSAPP_TEMPLATE_AGENT_NEW_BOOKING | name, client, package, travelers, amount | A pilgrim pays for their package |
 | agent_passport_ready | UTILITY | WHATSAPP_TEMPLATE_AGENT_PASSPORT_READY | name, traveler, package | A passport passes both checks |
 | agent_payout_details_approved | UTILITY | WHATSAPP_TEMPLATE_AGENT_PAYOUT_APPROVED | name, method | Bank or M-Pesa details are approved |
@@ -147,6 +158,8 @@ Every card has an image, a short text, one button that opens umrahmarket.net, an
 | agent_deposit_plan ★ | UTILITY | WHATSAPP_TEMPLATE_AGENT_DEPOSIT_PLAN | name, summary, link | A pay-in-bits plan changes |
 | agent_package_reminder ★ | MARKETING | TWILIO_TEMPLATE_AGENT_PACKAGE_REMINDER_SID | name | Superadmin → WhatsApp → "Remind agents" |
 | agent_feature_update | MARKETING (card) | WHATSAPP_TEMPLATE_AGENT_FEATURE_UPDATE | image_path, name, update | Broadcast |
+| agent_umrah_reopened | MARKETING | WHATSAPP_TEMPLATE_AGENT_UMRAH_REOPENED | name, reopen_date | Broadcast / campaign when Umrah reopens; button opens batch upload |
+| agent_season_packages | MARKETING | WHATSAPP_TEMPLATE_AGENT_SEASON_PACKAGES | name, season | Broadcast / campaign before a season; button opens batch upload |
 
 ### Admins (sent to active superadmins' `phone_number`)
 

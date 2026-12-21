@@ -47,6 +47,7 @@ import { startAgentPackageReminderJob } from './jobs/agentPackageReminder.job.js
 import { publicWhatsappRoutes } from './routes/whatsappRoutes.js';
 import { startWhatsAppTemplateSync } from './services/whatsappTemplateSetup.service.js';
 import { startWhatsAppCampaignJob } from './services/whatsappCampaigns.service.js';
+import { startVerificationReminderJob } from './cron/verificationReminderJob.js';
 import savingsRoutes from './routes/savings.routes.js';
 import savingsAdminRoutes from './routes/savings.admin.routes.js';
 import { authenticateSuperadmin } from './routes/superadmin_routes.js';
@@ -434,6 +435,7 @@ const server = app.listen(PORT, '0.0.0.0', async () => {
   startDepositPlansJob();      // deposit-plan reconcile (5 min) + overdue/reminders (daily 09:00 EAT)
   startWhatsAppTemplateSync(); // loads dashboard-created template SIDs; re-checks ones in WhatsApp review (5 min)
   startWhatsAppCampaignJob();  // repeating WhatsApp campaigns (checks every 10 min; WHATSAPP_CAMPAIGNS_ENABLED=false to stop)
+  startVerificationReminderJob(); // agent document reminders (ENABLE_VERIFICATION_REMINDERS=true)
 
   logger.info('✅ Server is ready', {
     port: PORT,

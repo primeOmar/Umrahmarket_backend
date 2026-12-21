@@ -15,6 +15,7 @@ import {
 } from '../services/payments/accountingOverlay.js';
 import { applyCutOverrides, heldApiFields } from '../services/payments/agentCut.js';
 import { suspendPackage, liftSuspension, requestMoreChanges, SuspensionError } from '../services/packageSuspension.service.js';
+import { notifyDocumentRejected, notifyAgentVerified } from '../services/agentDocumentNotify.service.js';
 import blogRouter from './blog.routes.js';
 import taskRouter from './task.routes.js';
 import whatsappAdminRouter from './whatsappRoutes.js';
@@ -1725,6 +1726,10 @@ router.post('/documents/:docId/verify-item', authenticateSuperadmin, async (req,
 
     const overall = await recomputeOverallStatus(freshRow, req.superadmin.id);
 
+    // WhatsApp the agent (never blocks or fails the review).
+    if (safeStatus === 'rejected') void notifyDocumentRejected(existing.user_id, safeDocType, notes);
+    else if (overall === 'approved' && existing.status !== 'approved') void notifyAgentVerified(existing.user_id);
+
     await logAuditAction(
       req.superadmin.id, auditAction, 'document', auditResourceId,
       `${safeDocType} → ${safeStatus}${notes ? ` (${notes})` : ''}; overall bundle now ${overall}`,
@@ -1841,6 +1846,9 @@ router.post('/documents/:docId/verify', authenticateSuperadmin, async (req, res)
     }
 
     await logAuditAction(req.superadmin.id, auditAction, 'document', auditResourceId, notes || '', 'success', '', req);
+    // WhatsApp the agent (never blocks or fails the review).
+    if (safeStatus === 'rejected') void notifyDocumentRejected(updatedDoc.user_id, null, notes);
+    else if (existing.status !== 'approved') void notifyAgentVerified(updatedDoc.user_id);
     return res.json({ success: true, message: `Document ${safeStatus}` });
   } catch (err) {
     

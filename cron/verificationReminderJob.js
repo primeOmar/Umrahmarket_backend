@@ -3,6 +3,7 @@ import cron from 'node-cron';
 import { supabaseAdmin } from '../config/supabase.js';
 import { sendVerificationReminder } from '../services/agentVerification.service.js';
 import logger from '../config/logger.js';
+import { runRejectedDocumentReminders } from '../services/agentDocumentNotify.service.js';
 
 const MAX_REMINDERS = 5; // stop nagging after this many; surface to admin instead
 
@@ -53,6 +54,18 @@ export const runVerificationReminders = async () => {
   logger.info(`Sent verification reminders to ${stillPending.length} agent(s)`);
 };
 
-// Every hour, on the hour. Cheap query — only actually messages agents
-// whose last_reminder_sent_at is 48h+ old.
-cron.schedule('0 * * * *', runVerificationReminders);
+// Started from server.js. Opt-in with ENABLE_VERIFICATION_REMINDERS=true: when
+// first turned on, agents with an old last_reminder_sent_at are reminded in the
+// first hour (email + WhatsApp), up to MAX_REMINDERS each.
+//   - every hour: agents who have uploaded nothing, 48h+ after the last reminder;
+//   - daily 10:00 Nairobi: agents whose rejected documents are not replaced yet
+//     (agent_documents_fix_reminder, every 3 days, at most 3 times).
+export function startVerificationReminderJob() {
+  if (process.env.ENABLE_VERIFICATION_REMINDERS !== 'true') {
+    logger.info('[verificationReminderJob] disabled (set ENABLE_VERIFICATION_REMINDERS=true to enable)');
+    return;
+  }
+  cron.schedule('0 * * * *', () => runVerificationReminders().catch((e) => logger.error('[verificationReminderJob] run failed', { error: e.message })));
+  cron.schedule('0 10 * * *', () => runRejectedDocumentReminders().catch((e) => logger.error('[verificationReminderJob] rejected-docs run failed', { error: e.message })), { timezone: 'Africa/Nairobi' });
+  logger.info('[verificationReminderJob] scheduled (hourly upload reminders, daily 10:00 rejected-document reminders)');
+}
