@@ -10,7 +10,7 @@
 // reviewers can open. Buttons link to WHATSAPP_SITE_URL (default www.umrahmarket.net).
 import logger from '../config/logger.js';
 import { TEMPLATES, TEMPLATE_BY_KEY, contentCreateBody, lintTemplate, usesMedia } from './whatsappTemplates.catalog.js';
-import { isApproved, refreshTemplateSids, saveTemplateRow, storedTemplate } from './whatsappTemplateSids.js';
+import { getWhatsAppSetting, isApproved, refreshTemplateSids, saveTemplateRow, storedTemplate } from './whatsappTemplateSids.js';
 
 const API = 'https://content.twilio.com/v1';
 
@@ -25,7 +25,8 @@ export class SetupError extends Error {
 
 export function setupSettings() {
   const media = (process.env.WHATSAPP_MEDIA_BASE_URL || process.env.CLOUDFLARE_R2_PUBLIC_URL || '').replace(/\/+$/, '');
-  const sampleImage = String(process.env.WHATSAPP_SAMPLE_IMAGE || '').replace(/^\/+/, '');
+  // Uploaded from the dashboard (broadcast form → "Use as sample"), or set on Render.
+  const sampleImage = String(process.env.WHATSAPP_SAMPLE_IMAGE || getWhatsAppSetting('sample_image') || '').replace(/^\/+/, '');
   return {
     twilioReady: !!(process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN),
     site: (process.env.WHATSAPP_SITE_URL || 'https://www.umrahmarket.net').replace(/\/+$/, ''),

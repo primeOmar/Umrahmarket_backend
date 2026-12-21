@@ -60,6 +60,7 @@ export async function refreshTemplateSids() {
     if (error) throw error;
     rows = new Map((data || []).map((r) => [r.template_key, r]));
     tableMissingLogged = false;
+    await refreshWhatsAppSettings();
     return rows;
   } catch (err) {
     if (!tableMissingLogged) {
@@ -86,5 +87,33 @@ export async function saveTemplateRow(key, patch) {
   return row;
 }
 
+// ── Settings (public.whatsapp_settings), cached the same way ────────────────
+/** @type {Map<string, string>} */
+let settings = new Map();
+
+/** A dashboard setting, e.g. 'sample_image'. */
+export const getWhatsAppSetting = (key) => settings.get(key) ?? null;
+
+export async function refreshWhatsAppSettings() {
+  try {
+    const { data, error } = await supabaseAdmin.from('whatsapp_settings').select('key, value');
+    if (error) throw error;
+    settings = new Map((data || []).map((r) => [r.key, r.value]));
+  } catch { /* table not created yet: keep what we have */ }
+  return settings;
+}
+
+export async function saveWhatsAppSetting(key, value, by = null) {
+  const now = new Date().toISOString();
+  const { data: existing, error: readErr } = await supabaseAdmin.from('whatsapp_settings').select('key').eq('key', key).maybeSingle();
+  if (readErr) throw readErr;
+  const { error } = existing
+    ? await supabaseAdmin.from('whatsapp_settings').update({ value, updated_by: by, updated_at: now }).eq('key', key)
+    : await supabaseAdmin.from('whatsapp_settings').insert({ key, value, updated_by: by, updated_at: now });
+  if (error) throw error;
+  settings.set(key, value);
+}
+
 /** For tests. */
 export const _setRowsForTest = (list) => { rows = new Map(list.map((r) => [r.template_key, r])); };
+export const _setSettingsForTest = (obj) => { settings = new Map(Object.entries(obj)); };

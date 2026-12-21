@@ -14,23 +14,20 @@ Which SID a template is sent with:
 
 ## 1. One-time setup
 
-1. **Database table.** Run `sql/2026-12-20_whatsapp_templates.sql` in Supabase → SQL editor.
+1. **Database tables.** In Supabase → SQL editor run, in order,
+   `sql/2026-12-20_whatsapp_templates.sql` and `sql/2026-12-21_whatsapp_campaigns.sql`.
 2. **WhatsApp sender.** You need a WhatsApp Business sender in Twilio (Messaging → Senders) with
    the display name "UmrahMarket". You also need `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN` and
    `TWILIO_WHATSAPP_FROM` (or `TWILIO_WHATSAPP_MESSAGING_SERVICE_SID`) set on Render (already used today).
-3. **Images for the card templates.** Upload a sample image to R2 under `whatsapp/`, for example
-   `whatsapp/sample.jpg`.
-   - Size: 1200×628 px (landscape) or 1080×1080, JPG or PNG, **under 5 MB**.
-   - WhatsApp reviewers reject cards whose sample image does not load.
-4. **Image settings** on Render (to create image cards from the dashboard) and in your local
-   `.env` (for the script):
-   ```
-   WHATSAPP_MEDIA_BASE_URL=https://<your public R2 domain>   # falls back to CLOUDFLARE_R2_PUBLIC_URL
-   WHATSAPP_SAMPLE_IMAGE=whatsapp/sample.jpg
-   WHATSAPP_SITE_URL=https://www.umrahmarket.net             # optional
-   ```
-   Every card template's image must sit under `WHATSAPP_MEDIA_BASE_URL`. WhatsApp fixes the host
-   at approval time, and only the path after it can change per message.
+3. **Images for the card templates.** `CLOUDFLARE_R2_PUBLIC_URL` must be set on Render (it already
+   is for package photos). Then, in Message templates, press **Upload sample image** in the yellow
+   box. That picture is only what WhatsApp's reviewers see when the templates are submitted.
+   - WhatsApp fixes the image **host** (your R2 address) at approval. The picture itself is variable
+     `{{1}}`, so every message can use a different one: upload it in the broadcast form.
+   - Uploads are converted to JPEG, at most 1600 px wide and under 5 MB. Landscape 1200×628 looks best.
+   - Optional Render overrides: `WHATSAPP_MEDIA_BASE_URL` (must equal `CLOUDFLARE_R2_PUBLIC_URL` for
+     uploads to work), `WHATSAPP_SAMPLE_IMAGE` (a path under it), `WHATSAPP_SITE_URL` (button links,
+     default https://www.umrahmarket.net).
 
 ## 2. Create and submit from the dashboard
 
@@ -65,6 +62,24 @@ Render variables.
 
 The templates that existed before keep their old variable names (`TWILIO_TEMPLATE_*_SID`) and the
 same `{{1}}, {{2}}…` order. If those are already set on Render, leave them as they are.
+
+## 2c. Sending, images and repeating campaigns
+
+Superadmin → WhatsApp → **Send a message**:
+
+- Pick a template. For an image card, press **Upload image**: the picture is stored in R2 under
+  `whatsapp/<month>/` and filled in for you, with a preview.
+- Tick **Repeat automatically** to make it a campaign: choose how often (every day to every 30 days),
+  the time (Nairobi), an optional end date, and whether to send the first one now.
+- **Repeating campaigns** lists them with the next send and the last result. **Edit** loads one
+  into the form: change the picture, text or audience and save; the next send uses it. **Pause**,
+  **Resume**, **Send now** (restarts the schedule from today) and **Delete** are there too.
+- The server checks for due campaigns every 10 minutes. Each send is a normal broadcast, so it
+  shows under Recent broadcasts with delivery status. `WHATSAPP_CAMPAIGNS_ENABLED=false` on Render
+  stops all campaigns.
+- Anyone who replies STOP is skipped by every broadcast and campaign, including numbers that are
+  not registered users (`whatsapp_opt_outs`). START removes them from that list.
+- More than one promotion a week to the same people can lower the number's quality rating.
 
 ## 3. Inbound webhook (STOP / START and auto-reply)
 

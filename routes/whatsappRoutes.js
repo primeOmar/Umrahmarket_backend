@@ -6,8 +6,14 @@ import express from 'express';
 import twilio from 'twilio';
 import { supabaseAdmin as supabase } from '../config/supabase.js';
 import logger from '../config/logger.js';
+import multer from 'multer';
+import { BroadcastError, runBroadcast, recordOptOut } from '../services/whatsappBroadcast.service.js';
+import { MediaError, UPLOAD_MAX_BYTES, mediaBaseUrl, uploadWhatsAppImage } from '../services/whatsappMedia.service.js';
+import { saveWhatsAppSetting } from '../services/whatsappTemplateSids.js';
 import {
-  sendWhatsAppBroadcast,
+  CampaignError, listCampaigns, createCampaign, updateCampaign, setCampaignActive, deleteCampaign, runCampaignNow,
+} from '../services/whatsappCampaigns.service.js';
+import {
   handleStatusWebhook,
   toE164Kenya,
   getWhatsAppConfigStatus,
@@ -27,33 +33,7 @@ const publicRouter = express.Router();
 const MAX_RECIPIENTS = 2000;
 const optedIn = (q) => q.or('whatsapp_opt_in.is.null,whatsapp_opt_in.eq.true');
 
-/** Parse pasted numbers (comma / newline / semicolon separated) into unique E.164 numbers. */
-export function parseNumbers(input) {
-  const raw = Array.isArray(input) ? input : String(input || '').split(/[\n,;]+/);
-  const valid = new Set();
-  const invalid = [];
-  for (const item of raw) {
-    let n = String(item || '').trim().replace(/[\s\-().]/g, '');
-    if (!n) continue;
-    if (n.startsWith('00')) n = `+${n.slice(2)}`;
-    const e164 = toE164Kenya(n);
-    if (e164 && /^\+\d{8,15}$/.test(e164)) valid.add(e164);
-    else invalid.push(String(item).trim());
-  }
-  return { valid: [...valid], invalid };
-}
-
-const fillVariables = (variables, recipient) => {
-  const out = {};
-  for (const [k, v] of Object.entries(variables || {})) {
-    out[k] = String(v ?? '')
-      .replace(/\{name\}/gi, recipient.firstName || 'there')
-      .replace(/[\r\n\t]+/g, ' ') // WhatsApp rejects newlines/tabs in variables
-      .replace(/ {4,}/g, '   ')
-      .trim();
-  }
-  return out;
-};
+export { parseNumbers } from '../services/whatsappBroadcast.service.js';
 
 // GET /whatsapp/config — whether sending is ready, and why not (shown in the compose UI)
 router.get('/config', async (req, res) => {
@@ -66,7 +46,8 @@ router.get('/config', async (req, res) => {
     }
     status.twilio = twilioCheck;
   }
-  res.json({ success: true, ...status });
+  // mediaBase: host image-card pictures are served from (to preview an image path).
+  res.json({ success: true, ...status, mediaBase: mediaBaseUrl() || null });
 });
 
 // GET /whatsapp/broadcasts/:id/messages — per-recipient delivery status for one broadcast
@@ -307,113 +288,82 @@ router.get('/broadcasts', async (_req, res) => {
 // "{name}" inside a variable value is replaced with each recipient's first name.
 router.post('/broadcast', async (req, res) => {
   const { audience = 'numbers_only', agentIds = [], extraNumbers = [], templateSid, templateName, variables = {} } = req.body || {};
-
-  if (!/^HX[0-9a-f]{32}$/i.test(templateSid || '')) {
-    return res.status(400).json({ success: false, message: 'A valid Twilio template SID (HX…) is required' });
-  }
-  if (!['selected_agents', 'all_agents', 'clients', 'numbers_only'].includes(audience)) {
-    return res.status(400).json({ success: false, message: 'Invalid audience' });
-  }
-
-  // Refuse up-front if the sender/credentials are broken, instead of recording
-  // one identical failure per recipient.
-  const config = getWhatsAppConfigStatus();
-  if (!config.ready) {
-    logger.error('[whatsapp] broadcast blocked — WhatsApp not configured', { problems: config.problems });
-    return res.status(503).json({ success: false, message: `WhatsApp is not configured: ${config.problems.join(' ')}` });
-  }
-
   try {
-    let recipients = [];
-
-    if (audience === 'all_agents' || audience === 'clients') {
-      const { data, error } = await optedIn(
-        supabase.from('profiles').select('id, phone, first_name, last_name')
-          .eq('role', audience === 'clients' ? 'client' : 'agent')
-          .not('phone', 'is', null)
-      );
-      if (error) throw error;
-      recipients = data;
-    } else if (audience === 'selected_agents' && Array.isArray(agentIds) && agentIds.length) {
-      const { data, error } = await optedIn(
-        supabase.from('profiles').select('id, phone, first_name, last_name')
-          .in('id', agentIds.slice(0, MAX_RECIPIENTS))
-          .eq('role', 'agent')
-          .not('phone', 'is', null)
-      );
-      if (error) throw error;
-      recipients = data;
-    }
-
-    recipients = recipients.map((p) => ({
-      id: p.id,
-      phone: p.phone,
-      type: audience === 'clients' ? 'client' : 'agent',
-      firstName: (p.first_name || '').trim(),
-    }));
-    const profileCount = recipients.length;
-
-    const { valid, invalid } = parseNumbers(extraNumbers);
-    const known = new Set(recipients.map((r) => toE164Kenya(r.phone)));
-    for (const phone of valid) {
-      if (!known.has(phone)) {
-        known.add(phone);
-        recipients.push({ id: null, phone, type: 'external', firstName: '' });
-      }
-    }
-
-    if (recipients.length === 0) {
-      return res.status(400).json({ success: false, message: 'No valid recipients with a WhatsApp number', invalidNumbers: invalid });
-    }
-    if (recipients.length > MAX_RECIPIENTS) {
-      return res.status(400).json({ success: false, message: `Too many recipients (max ${MAX_RECIPIENTS} per broadcast)` });
-    }
-
-    const { data: broadcast, error: bErr } = await supabase
-      .from('whatsapp_broadcasts')
-      .insert({
-        created_by: req.superadmin?.id || null,
-        template_sid: templateSid,
-        template_name: templateName || templateSid,
-        variables_map: variables,
-        recipient_count: recipients.length,
-        audience,
-      })
-      .select()
-      .single();
-    if (bErr) throw bErr;
-
-    logger.info('[whatsapp] broadcast started', {
-      broadcastId: broadcast.id, by: req.superadmin?.id || null, audience, recipients: recipients.length, templateSid,
-    });
-
-    const { sentCount, failedCount, failed, abortedReason } = await sendWhatsAppBroadcast({
-      recipients,
-      templateSid,
-      templateName: templateName || templateSid,
-      category: 'marketing_broadcast',
-      broadcastId: broadcast.id,
-      buildVariables: (r) => fillVariables(variables, r),
-    });
-
-    await supabase.from('whatsapp_broadcasts').update({ sent_count: sentCount, failed_count: failedCount }).eq('id', broadcast.id);
-
-    res.json({
-      success: true,
-      broadcastId: broadcast.id,
-      recipientCount: recipients.length,
-      profileRecipients: profileCount,
-      externalRecipients: recipients.length - profileCount,
-      sentCount,
-      failedCount,
-      failed,
-      abortedReason: abortedReason || null,
-      invalidNumbers: invalid,
-    });
+    const r = await runBroadcast({ audience, agentIds, extraNumbers, templateSid, templateName, variables, createdBy: req.superadmin?.id || null });
+    res.json({ success: true, ...r });
   } catch (err) {
+    if (err instanceof BroadcastError) return res.status(err.status).json({ success: false, message: err.message, ...err.extra });
     logger.error('[whatsapp] broadcast failed', { error: err.message });
     res.status(500).json({ success: false, message: 'Broadcast failed' });
   }
+});
+
+// ── Images for image-card templates ─────────────────────────────────────────
+const imageUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: UPLOAD_MAX_BYTES, files: 1 } });
+
+// POST /whatsapp/media (multipart: image; ?sample=1 also makes it the sample
+// image WhatsApp's reviewers see when image templates are submitted)
+// → { path, url }: put `path` in the template's image variable.
+router.post('/media', (req, res, next) => imageUpload.single('image')(req, res, (err) => {
+  if (err) return res.status(400).json({ success: false, message: err.code === 'LIMIT_FILE_SIZE' ? `Image too large (max ${UPLOAD_MAX_BYTES / 1024 / 1024} MB)` : err.message });
+  next();
+}), async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ success: false, message: 'No image received' });
+    const by = req.superadmin?.id || null;
+    const img = await uploadWhatsAppImage(req.file.buffer, { by });
+    if (req.query.sample === '1') await saveWhatsAppSetting('sample_image', img.path, by);
+    res.json({ success: true, ...img, sample: req.query.sample === '1' });
+  } catch (err) {
+    if (err instanceof MediaError) return res.status(err.status).json({ success: false, message: err.message });
+    logger.error('[whatsapp] image upload failed', { error: err.message });
+    res.status(500).json({ success: false, message: 'Image upload failed' });
+  }
+});
+
+// ── Repeating campaigns ─────────────────────────────────────────────────────
+const campaignFail = (res, err, what) => {
+  if (err instanceof CampaignError) return res.status(err.status).json({ success: false, message: err.message });
+  logger.error(`[whatsapp] ${what} failed`, { error: err.message });
+  res.status(500).json({ success: false, message: `Could not ${what}` });
+};
+
+// GET /whatsapp/campaigns
+router.get('/campaigns', async (_req, res) => {
+  try { res.json({ success: true, campaigns: await listCampaigns() }); }
+  catch (err) { campaignFail(res, err, 'load campaigns'); }
+});
+
+// POST /whatsapp/campaigns { name, templateSid, templateName?, variables, audience, agentIds?,
+//   extraNumbers?, intervalDays, sendHour, endsAt?, sendNow? }
+router.post('/campaigns', async (req, res) => {
+  try {
+    const by = req.superadmin?.id || null;
+    const campaign = await createCampaign(req.body || {}, { by });
+    const firstRound = req.body?.sendNow ? await runCampaignNow(campaign.id, { by }) : null;
+    res.json({ success: true, campaign, firstRound });
+  } catch (err) { campaignFail(res, err, 'create the campaign'); }
+});
+
+// PATCH /whatsapp/campaigns/:id — change image/text/audience/schedule; the next send uses it.
+router.patch('/campaigns/:id', async (req, res) => {
+  try { res.json({ success: true, campaign: await updateCampaign(req.params.id, req.body || {}, { by: req.superadmin?.id || null }) }); }
+  catch (err) { campaignFail(res, err, 'update the campaign'); }
+});
+
+// POST /whatsapp/campaigns/:id/(pause|resume|run)
+router.post('/campaigns/:id/:action(pause|resume|run)', async (req, res) => {
+  const by = req.superadmin?.id || null;
+  try {
+    if (req.params.action === 'run') return res.json({ success: true, result: await runCampaignNow(req.params.id, { by }) });
+    res.json({ success: true, campaign: await setCampaignActive(req.params.id, req.params.action === 'resume', { by }) });
+  } catch (err) { campaignFail(res, err, `${req.params.action} the campaign`); }
+});
+
+// DELETE /whatsapp/campaigns/:id
+router.delete('/campaigns/:id', async (req, res) => {
+  try { await deleteCampaign(req.params.id); res.json({ success: true }); }
+  catch (err) { campaignFail(res, err, 'delete the campaign'); }
 });
 
 // POST /whatsapp/agent-package-reminder { onlyWithoutPackages?: boolean, ignoreCooldown?: boolean }
@@ -487,6 +437,8 @@ publicRouter.post('/inbound', express.urlencoded({ extended: false }), async (re
       const optIn = START_RE.test(text);
       const { error } = await supabase.from('profiles').update({ whatsapp_opt_in: optIn }).in('phone', variants);
       if (error) throw error;
+      // Also for numbers that aren't registered users (pasted into broadcasts / campaigns).
+      await recordOptOut(variants[0], !optIn, text);
       logger.info('[whatsapp] opt-in changed by reply', { optIn, from: variants[0]?.replace(/\d{4}$/, '****') });
       return res.send(twiml(optIn
         ? 'You will receive UmrahMarket WhatsApp updates again. Reply STOP at any time to stop.'
