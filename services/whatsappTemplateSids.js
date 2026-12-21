@@ -10,11 +10,13 @@
 // refreshed from the database every few minutes and after every save.
 import { supabaseAdmin } from '../config/supabase.js';
 import logger from '../config/logger.js';
-import { TEMPLATES, TEMPLATE_BY_KEY } from './whatsappTemplates.catalog.js';
+import { TEMPLATES, TEMPLATE_BY_KEY, registerCustomTemplates } from './whatsappTemplates.catalog.js';
+import { toTemplateDef } from './whatsappCustomTemplates.js';
 
 export const SID_RE = /^HX[0-9a-f]{32}$/i;
 const TABLE = 'whatsapp_templates';
-const BY_ENV = new Map(TEMPLATES.map((t) => [t.envVar, t]));
+// Looked up each time: dashboard-built templates join the catalog at runtime.
+const byEnv = (envVar) => TEMPLATES.find((t) => t.envVar === envVar) || null;
 
 /** @type {Map<string, object>} template_key → row */
 let rows = new Map();
@@ -37,7 +39,7 @@ export const storedTemplate = (key) => rows.get(key) || null;
 export function resolveTemplateSid(envVar) {
   const fromEnv = envSid(envVar);
   if (fromEnv) return fromEnv;
-  const t = BY_ENV.get(envVar);
+  const t = byEnv(envVar);
   const row = t ? rows.get(t.key) : null;
   return row && isApproved(row) && SID_RE.test(row.content_sid) ? row.content_sid : null;
 }
@@ -61,6 +63,7 @@ export async function refreshTemplateSids() {
     rows = new Map((data || []).map((r) => [r.template_key, r]));
     tableMissingLogged = false;
     await refreshWhatsAppSettings();
+    await refreshCustomTemplates();
     return rows;
   } catch (err) {
     if (!tableMissingLogged) {
@@ -117,3 +120,25 @@ export async function saveWhatsAppSetting(key, value, by = null) {
 /** For tests. */
 export const _setRowsForTest = (list) => { rows = new Map(list.map((r) => [r.template_key, r])); };
 export const _setSettingsForTest = (obj) => { settings = new Map(Object.entries(obj)); };
+
+// ── Templates built on the dashboard (whatsapp_custom_templates) ───────────
+let customMissingLogged = false;
+/** Load dashboard-built templates into the catalog. Never throws. */
+export async function refreshCustomTemplates() {
+  try {
+    const { data, error } = await supabaseAdmin.from('whatsapp_custom_templates').select('key, definition, active');
+    if (error) throw error;
+    const defs = [];
+    for (const r of data || []) {
+      try { defs.push(toTemplateDef({ ...r.definition, key: r.key, active: r.active !== false })); }
+      catch (err) { logger.warn('[whatsappTemplates] bad custom template skipped', { key: r.key, error: err.message }); }
+    }
+    registerCustomTemplates(defs);
+    customMissingLogged = false;
+  } catch (err) {
+    if (!customMissingLogged) {
+      customMissingLogged = true;
+      logger.warn('[whatsappTemplates] could not load custom templates (run sql/2026-12-22_whatsapp_custom_templates.sql?)', { error: err.message });
+    }
+  }
+}

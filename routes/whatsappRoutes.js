@@ -19,7 +19,11 @@ import {
   getWhatsAppConfigStatus,
   verifyTwilioAccount,
 } from '../services/whatsappService.js';
-import { TEMPLATES, usesMedia } from '../services/whatsappTemplates.catalog.js';
+import { TEMPLATES, TEMPLATE_BY_KEY, usesMedia } from '../services/whatsappTemplates.catalog.js';
+import {
+  CustomTemplateError, builderOptions, previewDefinition, listCustomTemplates, createCustomTemplate,
+  updateCustomTemplate, setCustomTemplateActive, deleteCustomTemplate,
+} from '../services/whatsappCustomTemplates.service.js';
 import {
   resolveReminderRecipients,
   sendAgentPackageReminders,
@@ -100,7 +104,7 @@ router.get('/templates', async (_req, res) => {
   }
 });
 
-const CATALOG_BY_NAME = new Map(TEMPLATES.map((t) => [t.key, t]));
+const CATALOG_BY_NAME = TEMPLATE_BY_KEY; // includes templates from the builder
 const SID_RE = /^HX[0-9a-f]{32}$/i;
 
 // GET /whatsapp/catalog?check=1 — every template UmrahMarket uses: which
@@ -116,6 +120,7 @@ router.get('/catalog', async (req, res) => {
     return {
       key: t.key, audience: t.audience, category: t.category, envVar: t.envVar,
       description: t.description, usedBy: t.usedBy, vars: t.vars, existing: !!t.existing,
+      custom: !!t.custom, trigger: t.trigger || null, active: t.custom ? t.active !== false : true,
       hasImage: usesMedia(t),
       preview: (() => { const d = Object.values(t.types({ site: 'https://www.umrahmarket.net', media: '[image]' }))[0]; return { body: d.body || d.title, footer: d.subtitle || null, buttons: (d.actions || []).map((a) => a.title) }; })(),
       // sidSet: a SID is in use for sending right now.
@@ -364,6 +369,53 @@ router.post('/campaigns/:id/:action(pause|resume|run)', async (req, res) => {
 router.delete('/campaigns/:id', async (req, res) => {
   try { await deleteCampaign(req.params.id); res.json({ success: true }); }
   catch (err) { campaignFail(res, err, 'delete the campaign'); }
+});
+
+// ── Template builder ────────────────────────────────────────────────────────
+const customFail = (res, err, what) => {
+  if (err instanceof CustomTemplateError || err instanceof SetupError) {
+    return res.status(err.status).json({ success: false, message: err.message, problems: err.problems || [] });
+  }
+  logger.error(`[whatsapp] ${what} failed`, { error: err.message });
+  res.status(500).json({ success: false, message: `Could not ${what}` });
+};
+
+// GET /whatsapp/custom-templates → saved builder templates + layouts + automatic events
+router.get('/custom-templates', async (req, res) => {
+  try { res.json({ success: true, templates: await listCustomTemplates(), options: builderOptions() }); }
+  catch (err) { customFail(res, err, 'load your templates'); }
+});
+
+// POST /whatsapp/custom-templates/preview { definition, key? } → { problems, preview }
+router.post('/custom-templates/preview', (req, res) => {
+  const { problems, preview, def } = previewDefinition(req.body?.definition || {}, { key: req.body?.key || null });
+  res.json({ success: true, problems, preview, key: def.key });
+});
+
+// POST /whatsapp/custom-templates { definition, submit? } — save (and optionally create + submit)
+router.post('/custom-templates', async (req, res) => {
+  try {
+    const out = await createCustomTemplate(req.body?.definition || {}, { by: byWho(req), submit: req.body?.submit === true });
+    res.status(201).json({ success: true, ...out, setup: out.setup ? { action: out.setup.action, ...rowOut(out.setup.row) } : null });
+  } catch (err) { customFail(res, err, 'save the template'); }
+});
+
+// PUT /whatsapp/custom-templates/:key { definition }
+router.put('/custom-templates/:key', async (req, res) => {
+  try { res.json({ success: true, ...(await updateCustomTemplate(req.params.key, req.body?.definition || {}, { by: byWho(req) })) }); }
+  catch (err) { customFail(res, err, 'update the template'); }
+});
+
+// POST /whatsapp/custom-templates/:key/(pause|resume) — automatic sending off/on
+router.post('/custom-templates/:key/:action(pause|resume)', async (req, res) => {
+  try { res.json({ success: true, ...(await setCustomTemplateActive(req.params.key, req.params.action === 'resume', { by: byWho(req) })) }); }
+  catch (err) { customFail(res, err, 'change the template'); }
+});
+
+// DELETE /whatsapp/custom-templates/:key
+router.delete('/custom-templates/:key', async (req, res) => {
+  try { res.json({ success: true, ...(await deleteCustomTemplate(req.params.key)) }); }
+  catch (err) { customFail(res, err, 'delete the template'); }
 });
 
 // POST /whatsapp/agent-package-reminder { onlyWithoutPackages?: boolean, ignoreCooldown?: boolean }

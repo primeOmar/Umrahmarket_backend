@@ -15,6 +15,7 @@ import logger from '../config/logger.js';
 import { sendWhatsAppTemplate } from './whatsappService.js';
 import { TEMPLATE_BY_KEY } from './whatsappTemplates.catalog.js';
 import { templateSidInfo } from './whatsappTemplateSids.js';
+import { customForEvent } from './whatsappCustomTemplates.js';
 
 /** HX… SID to send: the env var on Render, else an approved one set up from the dashboard. */
 export const templateSid = (key) => templateSidInfo(key).sid;
@@ -66,14 +67,33 @@ export async function sendTemplate(key, { to, values = {}, meta = {} }) {
   }
 }
 
-/** Send to a profile (pilgrim or agent) if they have a phone and haven't opted out. */
+/**
+ * What one event sends: the built-in template (if live) and any live, switched-on
+ * templates from the template builder attached to it. A builder template marked
+ * "instead of the built-in message" replaces the built-in one.
+ */
+function plan(key) {
+  const t = TEMPLATE_BY_KEY.get(key);
+  const extra = t && !t.custom ? customForEvent(key).filter((c) => templateSid(c.key)) : [];
+  const replaced = extra.some((c) => c.definition?.replaceBuiltIn);
+  return { builtIn: !replaced && !!templateSid(key), extra };
+}
+
+/** Send to a profile (pilgrim or agent) if they have a phone and haven't opted out. Also sends builder templates attached to this event. */
 export async function notifyProfile(key, profileId, values = {}, meta = {}) {
   try {
-    if (!profileId || !templateSid(key)) return { ok: false, skipped: true };
+    const { builtIn, extra } = plan(key);
+    if (!profileId || (!builtIn && !extra.length)) return { ok: false, skipped: true };
     const { data: p } = await supabaseAdmin.from('profiles')
       .select('id, phone, whatsapp_opt_in, role').eq('id', profileId).maybeSingle();
     if (!p?.phone || p.whatsapp_opt_in === false) return { ok: false, skipped: true, error: 'No phone or opted out' };
-    return await sendTemplate(key, { to: p.phone, values, meta: { recipientType: p.role || 'client', recipientId: p.id, ...meta } });
+    const m = { recipientType: p.role || 'client', recipientId: p.id, ...meta };
+    const result = builtIn ? await sendTemplate(key, { to: p.phone, values, meta: m }) : { ok: false, skipped: true };
+    for (const c of extra) {
+      const r = await sendTemplate(c.key, { to: p.phone, values, meta: { ...m, event: key } });
+      if (r.ok && !result.ok) Object.assign(result, { ok: true, skipped: false });
+    }
+    return result;
   } catch (err) {
     logger.error('[whatsappNotify] notifyProfile failed', { key, error: err.message });
     return { ok: false, error: err.message };
@@ -83,11 +103,13 @@ export async function notifyProfile(key, profileId, values = {}, meta = {}) {
 /** Send to every active superadmin with a phone number. */
 export async function notifyAdmins(key, values = {}, meta = {}) {
   try {
-    if (!templateSid(key)) return { ok: false, skipped: true };
+    const { builtIn, extra } = plan(key);
+    if (!builtIn && !extra.length) return { ok: false, skipped: true };
     const { data, error } = await supabaseAdmin.from('superadmin_credentials').select('phone_number, status');
     if (error) throw error;
     const phones = [...new Set((data || []).filter((a) => a.status === 'active' && a.phone_number).map((a) => a.phone_number))];
-    const results = await Promise.all(phones.map((to) => sendTemplate(key, { to, values, meta: { recipientType: 'admin', ...meta } })));
+    const keys = [...(builtIn ? [key] : []), ...extra.map((c) => c.key)];
+    const results = await Promise.all(phones.flatMap((to) => keys.map((k) => sendTemplate(k, { to, values, meta: { recipientType: 'admin', ...meta } }))));
     return { ok: results.some((r) => r.ok), sent: results.filter((r) => r.ok).length };
   } catch (err) {
     logger.error('[whatsappNotify] notifyAdmins failed', { key, error: err.message });

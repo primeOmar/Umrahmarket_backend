@@ -62,6 +62,12 @@ export async function listTwilioContents() {
   return byName;
 }
 
+/** Delete a Content template in Twilio. Never throws (a leftover copy is harmless). */
+export async function deleteTwilioContent(contentSid) {
+  try { await api('DELETE', `/Content/${contentSid}`); return true; }
+  catch (err) { logger.warn('[whatsappTemplates] content not deleted', { sid: contentSid, error: err.message }); return false; }
+}
+
 /** WhatsApp approval status of a Content SID: { status, reason }. */
 export async function fetchApproval(contentSid) {
   const r = await api('GET', `/Content/${contentSid}/ApprovalRequests`);

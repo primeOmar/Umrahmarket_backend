@@ -81,6 +81,28 @@ Superadmin → WhatsApp → **Send a message**:
   not registered users (`whatsapp_opt_outs`). START removes them from that list.
 - More than one promotion a week to the same people can lower the number's quality rating.
 
+## 2d. Template builder (no code)
+
+Superadmin → WhatsApp → **Template builder** makes new templates from a form
+(run `sql/2026-12-22_whatsapp_custom_templates.sql` once first):
+
+1. **How is it sent?** *By you* (pick it in Broadcast, once or as a repeating
+   campaign) or *Automatically* (choose the event: booking paid, payout sent,
+   document rejected, …). Automatic ones are sent with the same values as the
+   standard message for that event, either **as well as** it or **instead of** it.
+2. **Who receives it**, **type** (Update = UTILITY, Promotion = MARKETING; the
+   "Reply STOP" line is added for you) and **layout** (text, text + up to 2
+   buttons, or image card; image cards are manual only).
+3. Write the message with `{placeholders}`. `{name}` is each person's first
+   name; for automatic templates only the event's values can be used. Give an
+   example value for each one (WhatsApp's reviewers read them).
+4. The preview checks WhatsApp's rules as you type. **Save & submit** creates it
+   in Twilio and sends it for approval; it then appears in *Message templates*
+   like the built-in ones.
+
+Approved wording can't change: use **Duplicate** and save it under a new name.
+**Pause** stops an automatic template without deleting it.
+
 ## 3. Inbound webhook (STOP / START and auto-reply)
 
 In Twilio, open the WhatsApp sender → **"A message comes in"** and set:
@@ -107,6 +129,7 @@ it, and requests with a wrong or missing signature are refused.
 | Key | Render variable | Variables | Sent when |
 |---|---|---|---|
 | booking_confirmed ★ | WHATSAPP_TEMPLATE_BOOKING_CONFIRMED | name, package, reference, amount, link | A payment completes (after the receipt email) |
+| booking_passport_reminder | WHATSAPP_TEMPLATE_BOOKING_PASSPORT_REMINDER | name, package, missing | Daily 10:30: a paid booking still missing passports (from 2 days after booking, every 3 days, at most 3) |
 | passport_failed | WHATSAPP_TEMPLATE_PASSPORT_FAILED | name, traveler, reason | The automatic passport check fails |
 | passport_approved | WHATSAPP_TEMPLATE_PASSPORT_APPROVED | name, traveler, package | A superadmin approves the passport |
 | passport_rejected | WHATSAPP_TEMPLATE_PASSPORT_REJECTED | name, traveler, reason | A superadmin rejects the passport |
@@ -155,6 +178,11 @@ Every card has an image, a short text, one button that opens umrahmarket.net, an
 | agent_payout_details_approved | UTILITY | WHATSAPP_TEMPLATE_AGENT_PAYOUT_APPROVED | name, method | Bank or M-Pesa details are approved |
 | agent_payout_details_rejected | UTILITY | WHATSAPP_TEMPLATE_AGENT_PAYOUT_REJECTED | name, method, reason | The details are rejected |
 | agent_package_suspended | UTILITY | WHATSAPP_TEMPLATE_AGENT_PACKAGE_SUSPENDED | name, package, reason | A package is suspended or changes are requested |
+| agent_package_restored | UTILITY | WHATSAPP_TEMPLATE_AGENT_PACKAGE_RESTORED | name, package | A suspension is lifted |
+| agent_bank_details_request | UTILITY | WHATSAPP_TEMPLATE_AGENT_BANK_DETAILS_REQUEST | name | Daily 10:30: verified agency with no bank account (or a rejected one); every 3 days, at most 3. Also usable from Broadcast |
+| agent_payout_sent | UTILITY | WHATSAPP_TEMPLATE_AGENT_PAYOUT_SENT | name, amount, package, client | Superadmin → Accounting → Disburse |
+| agent_new_request | UTILITY | WHATSAPP_TEMPLATE_AGENT_NEW_REQUEST | name, summary | A pilgrim (or guest) sends a custom package request: every recipient agent |
+| agent_offer_accepted | UTILITY | WHATSAPP_TEMPLATE_AGENT_OFFER_ACCEPTED | name, reference | The pilgrim accepts the agent's custom offer |
 | agent_deposit_plan ★ | UTILITY | WHATSAPP_TEMPLATE_AGENT_DEPOSIT_PLAN | name, summary, link | A pay-in-bits plan changes |
 | agent_package_reminder ★ | MARKETING | TWILIO_TEMPLATE_AGENT_PACKAGE_REMINDER_SID | name | Superadmin → WhatsApp → "Remind agents" |
 | agent_feature_update | MARKETING (card) | WHATSAPP_TEMPLATE_AGENT_FEATURE_UPDATE | image_path, name, update | Broadcast |
@@ -168,6 +196,8 @@ Every card has an image, a short text, one button that opens umrahmarket.net, an
 | task_assigned ★ | TWILIO_TEMPLATE_TASK_ASSIGNED_SID | name, task | A task is assigned |
 | admin_passport_review | WHATSAPP_TEMPLATE_ADMIN_PASSPORT_REVIEW | traveler, package, status | A passport needs a superadmin review (at most once an hour per passport) |
 | admin_action_required | WHATSAPP_TEMPLATE_ADMIN_ACTION_REQUIRED | item, details | An agent submits new payout details (reusable for other alerts) |
+
+The daily 10:30 reminders (bank details, passports) are on by default; set `WHATSAPP_REMINDERS_ENABLED=false` on Render to stop them.
 
 ## 5. Marketing rules (to protect the number's quality rating)
 

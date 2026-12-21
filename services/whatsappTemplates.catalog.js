@@ -55,6 +55,20 @@ export const TEMPLATES = [
     }),
   },
   {
+    key: 'booking_passport_reminder', audience: 'client', category: 'UTILITY',
+    envVar: 'WHATSAPP_TEMPLATE_BOOKING_PASSPORT_REMINDER',
+    vars: ['name', 'package', 'missing'],
+    samples: { name: 'Amina', package: '10 Days Ramadan Umrah', missing: '2 passports' },
+    description: 'Paid booking still missing traveller passports (2 days after booking, then every 3 days, at most 3).',
+    usedBy: 'cron/verificationReminderJob.js (daily, automatic)',
+    types: ({ site }) => ({
+      'twilio/call-to-action': {
+        body: 'Assalamu alaikum {{1}}, your booking for {{2}} still needs {{3}}. Please upload them soon so your agent can start the visa process.',
+        actions: [{ type: 'URL', title: 'Upload passports', url: `${site}/client/dashboard` }],
+      },
+    }),
+  },
+  {
     key: 'passport_failed', audience: 'client', category: 'UTILITY',
     envVar: 'WHATSAPP_TEMPLATE_PASSPORT_FAILED',
     vars: ['name', 'traveler', 'reason'],
@@ -530,6 +544,77 @@ export const TEMPLATES = [
       },
     }),
   },
+  // ── Agent payouts, requests, packages (automatic) ──
+  {
+    key: 'agent_bank_details_request', audience: 'agent', category: 'UTILITY',
+    envVar: 'WHATSAPP_TEMPLATE_AGENT_BANK_DETAILS_REQUEST',
+    vars: ['name'],
+    samples: { name: 'Hassan' },
+    description: 'Verified agency has no bank account on file (or it was rejected): ask them to add one so they can be paid.',
+    usedBy: 'cron/verificationReminderJob.js (daily: 1 day after verification, then every 3 days, at most 3) · also Broadcast',
+    types: ({ site }) => ({
+      'twilio/call-to-action': {
+        body: 'Hello {{1}}, please add your bank account details on UmrahMarket so we can pay you for your bookings. It takes two minutes: open your dashboard and the form appears.',
+        actions: [{ type: 'URL', title: 'Add bank details', url: `${site}/agent/dashboard` }],
+      },
+    }),
+  },
+  {
+    key: 'agent_payout_sent', audience: 'agent', category: 'UTILITY',
+    envVar: 'WHATSAPP_TEMPLATE_AGENT_PAYOUT_SENT',
+    vars: ['name', 'amount', 'package', 'client'],
+    samples: { name: 'Hassan', amount: 'KES 230,300', package: '10 Days Ramadan Umrah', client: 'Amina Yusuf' },
+    description: 'Superadmin marked a booking payment as disbursed to the agent.',
+    usedBy: 'Superadmin → Accounting → Disburse (automatic)',
+    types: ({ site }) => ({
+      'twilio/call-to-action': {
+        body: 'Hello {{1}}, UmrahMarket has sent your payout of {{2}} for {{3}} (client: {{4}}). It may take up to one working day to reach your account.',
+        actions: [{ type: 'URL', title: 'View accounting', url: `${site}/agent/dashboard?tab=accounting` }],
+      },
+    }),
+  },
+  {
+    key: 'agent_new_request', audience: 'agent', category: 'UTILITY',
+    envVar: 'WHATSAPP_TEMPLATE_AGENT_NEW_REQUEST',
+    vars: ['name', 'summary'],
+    samples: { name: 'Hassan', summary: '4 adults, March 2027, 14 nights, 5-star hotels' },
+    description: 'A pilgrim sent a custom package request to the agent.',
+    usedBy: 'controllers/inquiries.controller.js → createRequest / guest request (automatic)',
+    types: ({ site }) => ({
+      'twilio/call-to-action': {
+        body: 'Hello {{1}}, a pilgrim is asking for a custom Umrah package: {{2}}. Send your offer from your dashboard; the first good offers usually win.',
+        actions: [{ type: 'URL', title: 'View request', url: `${site}/agent/dashboard?tab=custom` }],
+      },
+    }),
+  },
+  {
+    key: 'agent_offer_accepted', audience: 'agent', category: 'UTILITY',
+    envVar: 'WHATSAPP_TEMPLATE_AGENT_OFFER_ACCEPTED',
+    vars: ['name', 'reference'],
+    samples: { name: 'Hassan', reference: 'A1B2C3' },
+    description: 'The pilgrim accepted the agent\'s offer on a custom request.',
+    usedBy: 'controllers/inquiries.controller.js → decideOffer (automatic)',
+    types: ({ site }) => ({
+      'twilio/call-to-action': {
+        body: 'Good news {{1}}, the pilgrim accepted your offer for custom request {{2}}. Please contact them soon to confirm the details.',
+        actions: [{ type: 'URL', title: 'Open request', url: `${site}/agent/dashboard?tab=custom` }],
+      },
+    }),
+  },
+  {
+    key: 'agent_package_restored', audience: 'agent', category: 'UTILITY',
+    envVar: 'WHATSAPP_TEMPLATE_AGENT_PACKAGE_RESTORED',
+    vars: ['name', 'package'],
+    samples: { name: 'Hassan', package: '10 Days Ramadan Umrah' },
+    description: 'Superadmin lifted a package suspension: the package is visible again.',
+    usedBy: 'services/packageSuspension.service.js → liftSuspension (automatic)',
+    types: ({ site }) => ({
+      'twilio/call-to-action': {
+        body: 'Hello {{1}}, thank you for the changes. Your package {{2}} has been reviewed and is visible to pilgrims again.',
+        actions: [{ type: 'URL', title: 'View packages', url: `${site}/agent/dashboard?tab=packages` }],
+      },
+    }),
+  },
 
   // ═══════════════════════════════ ADMINS ═══════════════════════════════════
   {
@@ -609,4 +694,21 @@ export function lintTemplate(t) {
   if (!['twilio/text', 'twilio/call-to-action', 'twilio/card', 'twilio/media'].includes(type)) problems.push(`unknown type ${type}`);
   if (t.category === 'MARKETING' && !JSON.stringify(json).includes('STOP')) problems.push('marketing template without an opt-out line');
   return problems;
+}
+
+/**
+ * Templates built in Superadmin → WhatsApp → Template builder are kept in the
+ * database and added here at runtime (marked custom: true). TEMPLATES and
+ * TEMPLATE_BY_KEY are updated in place so every importer sees them.
+ * @param {TemplateDef[]} defs
+ */
+export function registerCustomTemplates(defs) {
+  for (let i = TEMPLATES.length - 1; i >= 0; i--) {
+    if (TEMPLATES[i].custom) { TEMPLATE_BY_KEY.delete(TEMPLATES[i].key); TEMPLATES.splice(i, 1); }
+  }
+  for (const d of defs) {
+    if (TEMPLATE_BY_KEY.has(d.key)) continue; // never shadow a built-in
+    TEMPLATES.push(d);
+    TEMPLATE_BY_KEY.set(d.key, d);
+  }
 }
