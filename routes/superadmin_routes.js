@@ -16,6 +16,7 @@ import {
 import { applyCutOverrides, heldApiFields } from '../services/payments/agentCut.js';
 import { suspendPackage, liftSuspension, requestMoreChanges, SuspensionError } from '../services/packageSuspension.service.js';
 import { notifyDocumentRejected, notifyAgentVerified } from '../services/agentDocumentNotify.service.js';
+import { notifyPayoutSent } from '../services/whatsappAutoNotify.service.js';
 import blogRouter from './blog.routes.js';
 import taskRouter from './task.routes.js';
 import whatsappAdminRouter from './whatsappRoutes.js';
@@ -2294,6 +2295,7 @@ router.post('/accounting/transactions/:id/disburse', authenticateSuperadmin, asy
 
     await logAuditAction(req.superadmin.id, 'DISBURSE_TRANSACTION', 'transaction', id,
       `Disbursed KES ${agentShare.toLocaleString()} to agent${payoutFee != null ? ` (transfer cost KES ${payoutFee.toLocaleString()} paid by Umrah Market)` : ''}`, 'success', '', req);
+    void notifyPayoutSent(id, agentShare);
     res.json({ success: true, message: 'Transaction marked as disbursed', data: { id, disbursedAt: new Date().toISOString(), agentShare, payoutFeeKes: payoutFee } });
   } catch (err) {
     

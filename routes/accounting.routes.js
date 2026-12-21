@@ -3,6 +3,7 @@
  * Mount under /api/superadmin (all routes are prefixed /accounting/...)
  */
 import express from 'express';
+import { notifyPayoutSent } from '../services/whatsappAutoNotify.service.js';
 import PDFDocument from 'pdfkit';
 import jwt from 'jsonwebtoken';
 import { supabaseAdmin as supabase } from '../config/supabase.js';
@@ -272,6 +273,7 @@ router.post('/transactions/:id/disburse', authenticateSuperadmin, async (req, re
     const agentShare = amount - (amount * pct) / 100;
 
     await logAudit(req.superadmin.id, 'DISBURSE_TRANSACTION', 'transaction', id, `Disbursed KES ${agentShare.toLocaleString()} to agent. Package: ${payment.package?.name ?? id}`, 'success', '', req);
+    void notifyPayoutSent(id, agentShare);
     res.json({ success: true, message: 'Transaction marked as disbursed', data: { id, disbursedAt: new Date().toISOString(), disbursedBy: req.superadmin.id, agentShare } });
   } catch (err) {
     

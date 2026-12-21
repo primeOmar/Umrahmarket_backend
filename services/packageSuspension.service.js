@@ -202,6 +202,7 @@ export async function liftSuspension({ packageId, send = safeSend }) {
 
   const agent = await loadAgent(pkg.created_by);
   const emailed = await send(liftedEmail(agent, pkg, status), 'lifted');
+  await notifyProfile('agent_package_restored', agent?.id, { name: agent?.first_name || 'there', package: pkg.name || 'your package' });
   return { package: data[0], status, emailed };
 }
 

@@ -1,4 +1,5 @@
 import { resolveTemplateSid } from '../services/whatsappTemplateSids.js';
+import { notifyNewCustomRequest, notifyOfferAccepted } from '../services/whatsappAutoNotify.service.js';
 import jwt from 'jsonwebtoken';
 import { supabaseAdmin as supabase } from '../config/supabase.js';
 import logger from '../config/logger.js';
@@ -188,6 +189,7 @@ export const createRequest = async (req, res) => {
       throw rcpErr;
     }
 
+    void notifyNewCustomRequest(agents.map((a) => a.id), parsed.details);
     return res.status(201).json({ success: true, request_id: reqRow.id, notified_agents: agents.length });
   } catch (e) { return serverError(res, e, 'createRequest'); }
 };
@@ -257,6 +259,7 @@ export const decideOffer = async (req, res) => {
     if (accept) {
       await supabase.from('custom_package_requests')
         .update({ status: 'accepted', updated_at: now }).eq('id', reqRow.id);
+      void notifyOfferAccepted(rcp.id);
     }
     return res.json({ success: true });
   } catch (e) { return serverError(res, e, 'decideOffer'); }
@@ -576,6 +579,7 @@ export const createGuestRequest = async (req, res) => {
       throw rcpErr;
     }
 
+    void notifyNewCustomRequest(agents.map((a) => a.id), parsed.details);
     return res.status(201).json({
       success: true, request_id: reqRow.id, ref: refCode(reqRow.id), notified_agents: agents.length,
     });
