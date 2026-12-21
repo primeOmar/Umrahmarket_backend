@@ -17,7 +17,7 @@ Which SID a template is sent with:
 1. **Database table.** Run `sql/2026-12-20_whatsapp_templates.sql` in Supabase → SQL editor.
 2. **WhatsApp sender.** You need a WhatsApp Business sender in Twilio (Messaging → Senders) with
    the display name "UmrahMarket". You also need `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN` and
-   `TWILIO_WHATSAPP_NUMBER` (or `TWILIO_MESSAGING_SERVICE_SID`) set on Render (already used today).
+   `TWILIO_WHATSAPP_FROM` (or `TWILIO_WHATSAPP_MESSAGING_SERVICE_SID`) set on Render (already used today).
 3. **Images for the card templates.** Upload a sample image to R2 under `whatsapp/`, for example
    `whatsapp/sample.jpg`.
    - Size: 1200×628 px (landscape) or 1080×1080, JPG or PNG, **under 5 MB**.

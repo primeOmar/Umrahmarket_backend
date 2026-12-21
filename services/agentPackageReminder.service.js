@@ -76,7 +76,7 @@ export async function resolveReminderRecipients({ onlyWithoutPackages = true, ig
 export async function sendAgentPackageReminders({ onlyWithoutPackages = true, ignoreCooldown = false, createdBy = null } = {}) {
   const templateSid = resolveTemplateSid('TWILIO_TEMPLATE_AGENT_PACKAGE_REMINDER_SID');
   if (!templateSid) {
-    const err = new Error('TWILIO_TEMPLATE_AGENT_PACKAGE_REMINDER_SID is not set');
+    const err = new Error('The agent_package_reminder template is not live yet. Create it in Superadmin → WhatsApp → Message templates and wait for WhatsApp approval.');
     err.status = 400;
     throw err;
   }
