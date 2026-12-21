@@ -90,11 +90,23 @@ const statusPatch = (approval, extra = {}) => {
 };
 
 async function submit(t, row, by) {
-  await api('POST', `/Content/${row.content_sid}/ApprovalRequests/whatsapp`, {
+  // Already submitted (e.g. an earlier attempt went through but the status
+  // saved here lagged behind)? Just record the real status: no second request.
+  const before = await fetchApproval(row.content_sid).catch(() => null);
+  if (before && !SUBMITTABLE.has(before.status)) {
+    return saveTemplateRow(t.key, statusPatch(before, { submitted_at: row.submitted_at || new Date().toISOString(), updated_by: by }));
+  }
+  const posted = await api('POST', `/Content/${row.content_sid}/ApprovalRequests/whatsapp`, {
     name: row.approval_name || friendlyName(t, row.version || 1),
     category: t.category,
   });
-  const approval = await fetchApproval(row.content_sid).catch(() => ({ status: 'received', reason: null }));
+  // Twilio's read side can still say "unsubmitted" for a moment after a
+  // successful submit, so trust the submit response, then "received".
+  let approval = await fetchApproval(row.content_sid).catch(() => null);
+  if (!approval || SUBMITTABLE.has(approval.status)) {
+    const s = String(posted?.status || '').toLowerCase();
+    approval = { status: s && !SUBMITTABLE.has(s) ? s : 'received', reason: posted?.rejection_reason || null };
+  }
   return saveTemplateRow(t.key, statusPatch(approval, { submitted_at: new Date().toISOString(), updated_by: by }));
 }
 
@@ -239,7 +251,9 @@ export async function syncPendingApprovals({ olderThanMs = 10 * 60 * 1000 } = {}
   let changed = 0;
   for (const row of all.values()) {
     const s = String(row.approval_status || '').toLowerCase();
-    if (!IN_REVIEW.has(s)) continue;
+    // In review, or created but showing "not submitted" (a submit may have
+    // gone through after the status was saved).
+    if (!IN_REVIEW.has(s) && !SUBMITTABLE.has(s)) continue;
     if (row.checked_at && new Date(row.checked_at).getTime() > cutoff) continue;
     try {
       const approval = await fetchApproval(row.content_sid);
