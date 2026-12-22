@@ -6,6 +6,8 @@ import { sendBookingReceiptEmail } from '../services/bookingReceipt.service.js';
 import { getUsdKesRate, usdToKes, applySellMargin } from '../services/currency.service.js'; // <-- NEW
 import { computeBookingAmount, deriveClientCountry } from '../services/pricing.service.js'; // <-- travelers → total price
 import { isPackageExpired } from '../utils/packageExpiry.js';
+import { classifyStkResult, whenConfirmed } from '../services/mpesaConfirmation.service.js';
+import logger from '../config/logger.js';
 
 const KES_RATE       = Number(process.env.KES_PER_USD) || 130; // fallback if live rate + service fallback both fail
 const MPESA_PHONE_RE = /^254[17]\d{8}$/;
@@ -269,120 +271,121 @@ export const callback = async (req, res) => {
       return res.json({ ResultCode: 0, ResultDesc: 'Accepted' });
     }
 
-    const { MerchantRequestID, CheckoutRequestID, ResultCode, ResultDesc, CallbackMetadata } = body;
+    const { CheckoutRequestID, CallbackMetadata } = body;
+
+    // .eq(), never .or(): this value is attacker-controlled.
+    if (typeof CheckoutRequestID !== 'string' || !/^[a-zA-Z0-9_-]{5,80}$/.test(CheckoutRequestID)) {
+      return res.json({ ResultCode: 0, ResultDesc: 'Accepted' });
+    }
 
     const { data: payment, error: payErr } = await supabaseAdmin
       .from('payments')
-      .select('id, user_id, package_id, amount_kes, status, travelers, traveler_count')
-      .or(`checkout_request_id.eq.${CheckoutRequestID},merchant_request_id.eq.${MerchantRequestID}`)
+      .select('id, user_id, package_id, amount_kes, status, mpesa_ref, travelers, traveler_count')
+      .eq('checkout_request_id', CheckoutRequestID)
       .maybeSingle();
 
-    if (payErr) {
-      
-      return res.json({ ResultCode: 0, ResultDesc: 'Accepted' });
-    }
-    if (!payment) {
-      
-      return res.json({ ResultCode: 0, ResultDesc: 'Accepted' });
-    }
-    if (payment.status !== 'PENDING') {
-      return res.json({ ResultCode: 0, ResultDesc: 'Accepted' });
-    }
+    // A SUCCESS without a receipt was settled by the reconcile job; the
+    // callback may still supply the receipt number.
+    const actionable = payment && (
+      payment.status === 'PENDING' ||
+      payment.status === 'FAILED' ||
+      (payment.status === 'SUCCESS' && !payment.mpesa_ref)
+    );
 
-    // ── Payment failed / cancelled by user ───────────────────────────────
-    if (ResultCode !== 0) {
-      await supabaseAdmin
-        .from('payments')
-        .update({ status: 'FAILED', result_code: String(ResultCode), result_desc: ResultDesc })
-        .eq('id', payment.id);
+    if (!payErr && actionable) {
+      const items = Array.isArray(CallbackMetadata?.Item) ? CallbackMetadata.Item : [];
+      const receipt = items.find((i) => i?.Name === 'MpesaReceiptNumber')?.Value;
 
-      
-      return res.json({ ResultCode: 0, ResultDesc: 'Accepted' });
-    }
-
-    // ── Payment succeeded ────────────────────────────────────────────────
-    const meta = {};
-    (CallbackMetadata?.Item || []).forEach(i => { meta[i.Name] = i.Value; });
-    const mpesaRef   = meta.MpesaReceiptNumber || '';
-    const paidAmount = Number(meta.Amount) || payment.amount_kes;
-
-    if (Math.abs(paidAmount - payment.amount_kes) > 1) {
-      
-      await supabaseAdmin
-        .from('payments')
-        .update({ status: 'FAILED', result_desc: 'Amount mismatch' })
-        .eq('id', payment.id);
-      return res.json({ ResultCode: 0, ResultDesc: 'Accepted' });
-    }
-
-    await supabaseAdmin
-      .from('payments')
-      .update({
-        status:      'SUCCESS',
-        mpesa_ref:   mpesaRef,
-        result_code: '0',
-        result_desc: ResultDesc,
-        paid_at:     new Date().toISOString(),
-      })
-      .eq('id', payment.id);
-
-    // Create booking in Supabase
-    const { data: booking, error: bookErr } = await supabaseAdmin
-      .from('bookings')
-      .insert({
-        user_id:        payment.user_id,
-        package_id:     payment.package_id,
-        payment_id:     payment.id,
-        payment_method: 'MPESA',
-        amount_paid:    paidAmount,
-        currency:       'KES',
-        travelers:      payment.travelers ?? null,
-        traveler_count: payment.traveler_count ?? null,
-        status:         'confirmed',
-        confirmed_at:   new Date().toISOString(),
-      })
-      .select('id, package:package_id(id, name, created_by, agent_name)')
-      .single();
-
-    if (bookErr) {
-      
-    } else {
-      
-
-      // ─────────────────────────────────────────────────────────────────────────
-      // SEND AUTOMATED MESSAGE TO CLIENT AND AGENT (Callback path)
-      // ─────────────────────────────────────────────────────────────────────────
-      try {
-        const pkgName = booking.package?.name || 'Your booked package';
-        const agentId = booking.package?.created_by || null;
-        const agentName = booking.package?.agent_name || 'Travel Agency';
-
-        await createBookingMessage(
-          booking.id,
-          payment.user_id,
-          agentId,
-          pkgName,
-          agentName
-        );
-        
-      } catch (msgErr) {
-        
-      }
-
-      try {
-        await sendBookingReceiptEmail({ paymentId: payment.id, bookingId: booking.id });
-      } catch (mailErr) {
-        
-      }
+      await whenConfirmed(CheckoutRequestID, receipt ? String(receipt) : '',
+        (outcome, ref) => settleMpesaPayment(payment, outcome, ref));
     }
 
     return res.json({ ResultCode: 0, ResultDesc: 'Accepted' });
 
   } catch (err) {
-    
+    logger.error('[mpesa] callback failed', { error: err.message });
     return res.json({ ResultCode: 0, ResultDesc: 'Accepted' });
   }
 };
+
+// Applies a result already confirmed by Safaricom. Safe to call repeatedly:
+// only the call that changes the status creates the booking.
+export async function settleMpesaPayment(payment, outcome, mpesaRef = '') {
+  if (outcome.state === 'failed') {
+    const { error } = await supabaseAdmin
+      .from('payments')
+      .update({ status: 'FAILED', result_code: outcome.code, result_desc: outcome.desc })
+      .eq('id', payment.id)
+      .eq('status', 'PENDING');
+    if (error) throw new Error(error.message);
+    return;
+  }
+  if (outcome.state !== 'success') return;
+
+  const { data: changed, error } = await supabaseAdmin
+    .from('payments')
+    .update({
+      status:      'SUCCESS',
+      result_code: '0',
+      result_desc: outcome.desc,
+      paid_at:     new Date().toISOString(),
+      ...(mpesaRef && { mpesa_ref: mpesaRef }),
+    })
+    .eq('id', payment.id)
+    .in('status', ['PENDING', 'FAILED'])
+    .select('id');
+  if (error) throw new Error(error.message);
+
+  if (!changed?.length) {
+    if (mpesaRef && !payment.mpesa_ref) {
+      await supabaseAdmin.from('payments')
+        .update({ mpesa_ref: mpesaRef })
+        .eq('id', payment.id).eq('status', 'SUCCESS').is('mpesa_ref', null);
+    }
+    return;
+  }
+
+  const { data: booking, error: bookErr } = await supabaseAdmin
+    .from('bookings')
+    .insert({
+      user_id:        payment.user_id,
+      package_id:     payment.package_id,
+      payment_id:     payment.id,
+      payment_method: 'MPESA',
+      amount_paid:    payment.amount_kes,
+      currency:       'KES',
+      travelers:      payment.travelers ?? null,
+      traveler_count: payment.traveler_count ?? null,
+      status:         'confirmed',
+      confirmed_at:   new Date().toISOString(),
+    })
+    .select('id, package:package_id(id, name, created_by, agent_name)')
+    .single();
+
+  if (bookErr) {
+    // getStatus and recoverMissingBookings both recreate a missing booking.
+    logger.error('[mpesa] booking insert failed', { paymentId: payment.id, error: bookErr.message });
+    return;
+  }
+
+  try {
+    await createBookingMessage(
+      booking.id,
+      payment.user_id,
+      booking.package?.created_by || null,
+      booking.package?.name || 'Your booked package',
+      booking.package?.agent_name || 'Travel Agency'
+    );
+  } catch (msgErr) {
+    logger.error('[mpesa] booking message failed', { bookingId: booking.id, error: msgErr.message });
+  }
+
+  try {
+    await sendBookingReceiptEmail({ paymentId: payment.id, bookingId: booking.id });
+  } catch (mailErr) {
+    logger.error('[mpesa] receipt failed', { bookingId: booking.id, error: mailErr.message });
+  }
+}
 
 // ── GET /api/payments/mpesa/status/:checkoutRequestId ────────────────────────
 export const getStatus = async (req, res) => {
@@ -490,11 +493,12 @@ export const getStatus = async (req, res) => {
       if (rc === '0' || rc === 0)
         return res.json({ success: true, status: 'PENDING' });
 
-      if (rc !== undefined && rc !== '1032' && rc !== 1032) {
+      if (classifyStkResult(rc) === 'failed' && String(rc) !== '1032') {
         await supabaseAdmin
           .from('payments')
           .update({ status: 'FAILED', result_code: String(rc), result_desc: darajaRes.ResultDesc ?? darajaRes.resultDesc })
-          .eq('id', payment.id);
+          .eq('id', payment.id)
+          .eq('status', 'PENDING');
 
         return res.json({ success: true, status: 'FAILED', resultDesc: darajaRes.ResultDesc ?? darajaRes.resultDesc });
       }

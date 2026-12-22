@@ -1,6 +1,7 @@
 import express from 'express';
 import jwt from 'jsonwebtoken';
 import { S3Client, ListObjectsV2Command, GetObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
+import { PRIVATE_BUCKET } from '../config/privateBucket.js';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { supabaseAdmin as supabase } from '../config/supabase.js';
 import {
@@ -22,7 +23,8 @@ import taskRouter from './task.routes.js';
 import whatsappAdminRouter from './whatsappRoutes.js';
 // ⚠️ Adjust this path if email.service.js doesn't live under ../services/
 // in your repo — this mirrors config/security.config.js's relative depth.
-import { sendBroadcastEmail, sendPasswordResetEmail } from '../services/email.service.js';
+import { sendBroadcastEmail, sendPasswordResetEmail, sendBrandedEmail } from '../services/email.service.js';
+import { adminOtp, checkAdminOtp } from '../services/adminOtp.service.js';
 import logger from '../config/logger.js';
 const router = express.Router();
 const R2 = new S3Client({
@@ -82,7 +84,7 @@ router.get('/documents/:docId/signed-url', authenticateSuperadmin, async (req, r
   }
 });
 
-const R2_BUCKET = process.env.CLOUDFLARE_R2_BUCKET_NAME;
+const R2_BUCKET = PRIVATE_BUCKET;
 const DOCUMENT_KEYS = ['incorporation', 'tourism', 'krapin', 'director_id', 'office_photo'];
 const R2_SIGNED_URL_EXPIRES = 3600;
 
@@ -539,6 +541,19 @@ router.post('/login', async (req, res) => {
         expires_at:    expiresAt,
       });
 
+      const code = adminOtp(tempToken);
+      try {
+        await sendBrandedEmail({
+          to: superadmin.email,
+          subject: 'Your UmrahMarket admin sign-in code',
+          text: `Your sign-in code is ${code}. It expires in 10 minutes.`,
+          bodyHtml: `<p>Your sign-in code is <strong>${code}</strong>. It expires in 10 minutes.</p>`,
+        });
+      } catch (mailErr) {
+        logger.error('[superadmin] 2FA email failed', { id: superadmin.id, error: mailErr.message });
+        return res.status(502).json({ success: false, message: 'Could not send your sign-in code. Please try again.' });
+      }
+
       return res.json({
         success:      true,
         requires2FA:  true,
@@ -761,6 +776,16 @@ router.post('/verify-2fa', async (req, res) => {
     if (new Date(pending.expires_at) < new Date()) {
       await supabase.from('superadmin_2fa_pending').delete().eq('id', pending.id);
       return res.status(401).json({ success: false, message: '2FA session expired, please log in again' });
+    }
+
+    const otpResult = checkAdminOtp(sessionToken, code);
+    if (otpResult === 'locked') {
+      await supabase.from('superadmin_2fa_pending').delete().eq('id', pending.id);
+      return res.status(401).json({ success: false, message: 'Too many wrong codes, please log in again' });
+    }
+    if (otpResult !== 'ok') {
+      await logAuditAction(pending.superadmin_id, AUDIT_ACTIONS.LOGIN, 'superadmin', pending.superadmin_id, '', 'failed', 'Invalid 2FA code', req);
+      return res.status(401).json({ success: false, message: 'Incorrect code. Check your email for the sign-in code.' });
     }
 
     const superadmin = pending.superadmin_credentials;

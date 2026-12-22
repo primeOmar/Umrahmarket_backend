@@ -8,9 +8,12 @@
  * R2 object keys, not public URLs, so it needs the same signed-URL dance
  * document.routes.js does for GET /api/documents.
  * */
+import { maskContactDeep, maskContactText } from '../services/contactRedaction.service.js';
+import { publicLink } from '../utils/publicLinks.js';
 import express from 'express';
 import { notExpiredFilter } from '../utils/packageExpiry.js';
 import { S3Client, GetObjectCommand, ListObjectsV2Command } from '@aws-sdk/client-s3';
+import { PRIVATE_BUCKET } from '../config/privateBucket.js';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { supabaseAdmin as supabase } from '../config/supabase.js';
 import { publicList, publicMapsUrl, publicText } from '../lib/agentPublicProfile.js';
@@ -26,7 +29,7 @@ const R2 = new S3Client({
     secretAccessKey: process.env.CLOUDFLARE_R2_SECRET_ACCESS_KEY,
   },
 });
-const BUCKET = process.env.CLOUDFLARE_R2_BUCKET_NAME;
+const BUCKET = PRIVATE_BUCKET;
 
 // Office photo is agent-submitted KYC material, not something re-uploaded
 // through the profile editor — so unlike bio/logo, only show it publicly
@@ -118,8 +121,8 @@ router.get('/', async (req, res) => {
     const result = agents.map((a) => ({
       id: a.id,
       businessName: publicText(a.company_name),
-      firstName: a.first_name,
-      lastName: a.last_name,
+      firstName: publicText(a.first_name),
+      lastName: publicText(a.last_name),
       verificationStatus: a.verification_status,
       approved: a.approved,
       agentNumber: a.agent_number,
@@ -172,8 +175,8 @@ router.get('/:id', async (req, res) => {
       agent: {
         id: agent.id,
         businessName: publicText(agent.company_name),
-        firstName: agent.first_name,
-        lastName: agent.last_name,
+        firstName: publicText(agent.first_name),
+        lastName: publicText(agent.last_name),
         verificationStatus: agent.verification_status,
         approved: agent.approved,
         agentNumber: agent.agent_number,
@@ -186,7 +189,7 @@ router.get('/:id', async (req, res) => {
         memberSince: agent.created_at ? new Date(agent.created_at).getFullYear() : null,
         packages: (packages || []).map((p) => ({
           id: p.id,
-          title: p.name,
+          title: maskContactText(p.name),
           price: p.price,
           originalPrice: p.original_price,
           discount: p.discount,

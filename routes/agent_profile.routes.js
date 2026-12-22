@@ -17,6 +17,7 @@ import express from 'express';
 import multer from 'multer';
 import { supabaseAdmin as supabase } from '../config/supabase.js';
 import { requireAuth } from '../middleware/auth.middleware.js';
+import { PhotoCheckError, redactPhoto } from '../services/photoRedaction.service.js';
 import { assertNoContactDetails, isGoogleMapsUrl } from '../lib/agentPublicProfile.js';
 
 const router = express.Router();
@@ -34,7 +35,8 @@ const upload = multer({
 
 // Whitelist of fields an agent is allowed to self-edit. Deliberately
 // excludes verification_status, approved, agent_number, role, etc. — those
-// stay admin-controlled (see SuperAdminDashboard).
+// stay admin-controlled (see SuperAdminDashboard). No website link either:
+// agencies may not send pilgrims to their own sites to book outside UmrahMarket.
 const EDITABLE_FIELDS = {
   companyName: 'company_name',
   bio: 'bio',
@@ -44,8 +46,9 @@ const EDITABLE_FIELDS = {
   logoUrl: 'logo_url',
 };
 
-function toRow(body) {
+function toRow(body, agentId) {
   const row = {};
+  const ownLogos = `${process.env.SUPABASE_URL}/storage/v1/object/public/agent-logos/${agentId}/`;
   for (const [key, column] of Object.entries(EDITABLE_FIELDS)) {
     if (body[key] === undefined) continue;
 
@@ -64,6 +67,11 @@ function toRow(body) {
       if (bio.length > 2000) throw new Error('bio must be 2000 characters or fewer');
       assertNoContactDetails('Your bio', bio);
       row[column] = bio;
+    } else if (key === 'logoUrl') {
+      // Only a logo that went through POST /me/logo, where it was checked. Forms send the
+      // current value back, so any other value is ignored instead of failing the save.
+      if (body[key] === null || body[key] === '') row[column] = null;
+      else if (String(body[key]).startsWith(ownLogos) && !String(body[key]).includes('..')) row[column] = String(body[key]);
     } else if (key === 'officeMapsUrl') {
       const url = String(body[key] ?? '').trim();
       if (url && !isGoogleMapsUrl(url)) throw new Error('Office location must be a Google Maps link (https://maps.app.goo.gl/… or https://www.google.com/maps/…).');
@@ -122,7 +130,7 @@ router.put('/me/profile', requireAuth, async (req, res) => {
   try {
     let row;
     try {
-      row = toRow(req.body || {});
+      row = toRow(req.body || {}, req.user.id);
     } catch (validationErr) {
       return res.status(400).json({ success: false, message: validationErr.message });
     }
@@ -166,13 +174,22 @@ router.post('/me/logo', requireAuth, upload.single('logo'), async (req, res) => 
   try {
     if (!req.file) return res.status(400).json({ success: false, message: 'No logo file provided' });
 
-    const ext = (req.file.originalname.split('.').pop() || 'png').toLowerCase();
-    const path = `${req.user.id}/logo-${Date.now()}.${ext}`;
+    if (req.user.role !== 'agent') return res.status(403).json({ success: false, message: 'Agents only' });
+
+    // SVG is turned into pixels, so it cannot carry hidden text or scripts.
+    let logo;
+    try {
+      logo = await redactPhoto(req.file.buffer, { transparent: true });
+    } catch (checkErr) {
+      if (!(checkErr instanceof PhotoCheckError)) throw checkErr;
+      return res.status(checkErr.status).json({ success: false, message: checkErr.message });
+    }
+    const path = `${req.user.id}/logo-${Date.now()}${logo.ext}`;
 
     const { error: uploadErr } = await supabase.storage
       .from('agent-logos')
-      .upload(path, req.file.buffer, {
-        contentType: req.file.mimetype,
+      .upload(path, logo.buffer, {
+        contentType: logo.mime,
         upsert: true,
       });
 

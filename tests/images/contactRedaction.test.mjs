@@ -92,7 +92,8 @@ const PNG = Buffer.from('89504E470D0A1A0A0000000D4948445200000001000000010806000
 const files = (n) => Array.from({ length: n }, (_, i) => ({ buffer: PNG, mimetype: 'image/png', originalname: `p${i}.png` }));
 
 async function runUpload(n) {
-  const req = { files: files(n), userId: AGENT_ID, ip: '127.0.0.1' };
+  // Only agents may upload package photos (staging guard), as every real upload is.
+  const req = { files: files(n), userId: AGENT_ID, user: { id: AGENT_ID, role: 'agent' }, ip: '127.0.0.1' };
   const res = makeRes();
   let nextCalled = false;
   await uploadImagesToR2(req, res, () => { nextCalled = true; });

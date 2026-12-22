@@ -166,10 +166,13 @@ export const uploadRateLimiter = rateLimit({
 //    Complements rate-limiting: slows repeated abusers
 //    before hard-blocking them (better UX for edge cases).
 // ─────────────────────────────────────────────
+const SLOW_DOWN_AFTER = Number(process.env.SLOW_DOWN_AFTER) || 200;
 export const speedLimiter = slowDown({
   windowMs:    15 * 60 * 1000, // 15-minute sliding window
-  delayAfter:  200,            // first 200 req/window at full speed (was 50)
-  delayMs:     (used) => (used - 200) * 200, // +200 ms per extra request (was 500ms)
+  // SLOW_DOWN_AFTER: the practice server raises it, as RATE_LIMIT_MAX_REQUESTS:
+  // there the phone and every test share one address (127.0.0.1).
+  delayAfter:  SLOW_DOWN_AFTER, // first 200 req/window at full speed (was 50)
+  delayMs:     (used) => (used - SLOW_DOWN_AFTER) * 200, // +200 ms per extra request (was 500ms)
   maxDelayMs:  3000,           // cap at 3 s delay (was 5s)
 });
 

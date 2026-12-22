@@ -6,6 +6,7 @@ import { parseDocumentData, uploadDocumentsToR2 } from '../middleware/uploads/Up
 import { supabaseAdmin } from '../config/supabase.js';
 import { isGoogleMapsUrl } from '../lib/agentPublicProfile.js';
 import rateLimit from 'express-rate-limit';
+import { PRIVATE_BUCKET } from '../config/privateBucket.js';
 
 const router = express.Router();
 
@@ -44,7 +45,7 @@ const R2 = new S3Client({
   },
 });
 
-const BUCKET = process.env.CLOUDFLARE_R2_BUCKET_NAME;
+const BUCKET = PRIVATE_BUCKET;
 
 // ─── GET /api/documents ────────────────────────────────────────────────────────
 // Returns upload status + presigned view URL (1 hr) for each document type.

@@ -50,7 +50,14 @@ function setup({ enabled = true, tariffs = true, account = 'PAYBILL', price = 10
 }
 
 const initiate = (body = {}) => call(sc.initiate, { user: USER, body: { packageId: PKG_ID, phone: PHONE, ...body } });
-const stkCallback = (checkoutId, { rc = 0, amount = PRICE + FEE, receipt = 'TLK1AB2CD3' } = {}) => call(sc.callback, {
+// Staging: a callback is only a hint and the result is Safaricom's answer to our
+// own STK query. By default Safaricom agrees with the callback; `confirm: false`
+// models a forged callback (Safaricom still says "processing").
+const stkCallback = (checkoutId, { rc = 0, amount = PRICE + FEE, receipt = 'TLK1AB2CD3', confirm = true } = {}) => {
+  if (confirm) mpesa.queryResult[checkoutId] = { ResultCode: String(rc), ResultDesc: rc === 0 ? 'The service request is processed successfully.' : 'Request cancelled by user' };
+  return stkCallbackOnly(checkoutId, { rc, amount, receipt });
+};
+const stkCallbackOnly = (checkoutId, { rc, amount, receipt }) => call(sc.callback, {
   body: { Body: { stkCallback: {
     MerchantRequestID: 'MR', CheckoutRequestID: checkoutId, ResultCode: rc, ResultDesc: rc === 0 ? 'The service request is processed successfully.' : 'Request cancelled by user',
     ...(rc === 0 ? { CallbackMetadata: { Item: [{ Name: 'Amount', Value: amount }, { Name: 'MpesaReceiptNumber', Value: receipt }, { Name: 'PhoneNumber', Value: Number(PHONE) }] } } : {}),
@@ -156,18 +163,26 @@ test('callback success: booking at package price, frozen 6% financials, payout q
   assert.ok(id);
 });
 
-test('callback: cancelled by user → FAILED; amount without the fee → FAILED; no booking, no payout', async () => {
+test('callback: cancelled by user → FAILED; forged success while Safaricom says processing → PENDING; no booking, no payout', async () => {
   let res = await initiate();
   await stkCallback(res.body.checkoutRequestId, { rc: 1032 });
   assert.equal(payment().status, 'FAILED');
 
+  // Staging: the callback's amount and result are not trusted; Safaricom's answer is.
   setup();
   res = await initiate();
-  await stkCallback(res.body.checkoutRequestId, { amount: PRICE });
-  assert.equal(payment().status, 'FAILED');
-  assert.match(payment().result_desc, /amount mismatch/);
+  await stkCallback(res.body.checkoutRequestId, { amount: PRICE, confirm: false });
+  assert.equal(payment().status, 'PENDING');
   assert.equal(db.table('bookings').length, 0);
   assert.equal(db.table('payout_requests').length, 0);
+});
+
+test('a forged failure cannot cancel a payment Safaricom reports as made', async () => {
+  const res = await initiate();
+  mpesa.queryResult[res.body.checkoutRequestId] = { ResultCode: '0', ResultDesc: 'The service request is processed successfully.' };
+  await stkCallbackOnly(res.body.checkoutRequestId, { rc: 1032 });
+  assert.equal(payment().status, 'SUCCESS');
+  assert.equal(db.table('bookings').length, 1);
 });
 
 test('duplicate callbacks: one booking, one payout, one receipt', async () => {
@@ -214,6 +229,22 @@ test('production: callbacks from non-Safaricom IPs are ignored', async () => {
     process.env.MPESA_ENV = 'sandbox';
   }
   assert.equal(payment().status, 'PENDING');
+});
+
+test('production: a forged X-Forwarded-For naming a Safaricom IP is not believed', async () => {
+  const res = await initiate();
+  process.env.MPESA_ENV = 'production';
+  try {
+    await call(sc.callback, {
+      ip: '203.0.113.9',
+      headers: { 'x-forwarded-for': '196.201.214.200, 203.0.113.9' },
+      body: { Body: { stkCallback: { CheckoutRequestID: res.body.checkoutRequestId, ResultCode: 0, CallbackMetadata: { Item: [{ Name: 'Amount', Value: PRICE + FEE }] } } } },
+    });
+  } finally {
+    process.env.MPESA_ENV = 'sandbox';
+  }
+  assert.equal(payment().status, 'PENDING');
+  assert.equal(mpesa.queries.length, 0);
 });
 
 // ── Automatic payouts ───────────────────────────────────────────────────────

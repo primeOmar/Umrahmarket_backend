@@ -1,5 +1,6 @@
-import supabase from '../../config/supabase.js';
+import { supabaseAdmin as supabase } from '../../config/supabase.js';
 import { maskContactDetails } from '../../lib/contactRedaction.js';
+import { maskContactDeep } from '../../services/contactRedaction.service.js';
 
 // GET /api/packages/:id/itinerary  — public
 export const getItinerary = async (req, res) => {
@@ -13,7 +14,7 @@ export const getItinerary = async (req, res) => {
 
   if (error || !data) return res.json({ success: true, days: [] });
 
-  return res.json({ success: true, days: data.itinerary ?? [] });
+  return res.json({ success: true, days: maskContactDeep(data.itinerary ?? []) });
 };
 
 // POST /api/packages/:id/itinerary  — agent only

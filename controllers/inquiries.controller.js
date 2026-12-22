@@ -7,6 +7,15 @@ import config from '../config/security.config.js';
 import { sendGuestWhatsAppOtp, checkGuestWhatsAppOtp, toE164 } from '../services/guestVerification.service.js';
 import { sendWhatsAppTemplate } from '../services/whatsappService.js';
 import { sendCustomRequestReplyEmail } from '../services/email.service.js';
+import { maskContactDeep, maskContactText } from '../services/contactRedaction.service.js';
+import { notify } from '../services/push.service.js';
+
+const notifyAgentsOfRequest = (agents) => notify(agents.map((a) => a.id), {
+  kind: 'request',
+  title: 'New custom package request',
+  body: 'A pilgrim is asking agents for a custom Umrah package.',
+  route: '/agent/messages',
+});
 
 const GROUP_TYPES = ['family', 'friends', 'couple', 'solo', 'group', 'other'];
 const ROUTES = ['makkah', 'makkah_madinah', 'makkah_madinah_jeddah'];
@@ -41,7 +50,7 @@ const int = (v, min, max) => {
 
 // Clients sometimes paste phone numbers/emails into free text; requests are
 // meant to be anonymous until the client chooses to engage, so mask them.
-const maskContacts = (s) => s
+const maskContacts = (s) => maskContactText(s)
   .replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, '[hidden]')
   .replace(/(?:\+?\d[\s().-]*){9,}/g, '[hidden]');
 
@@ -189,6 +198,7 @@ export const createRequest = async (req, res) => {
       throw rcpErr;
     }
 
+    notifyAgentsOfRequest(agents);
     void notifyNewCustomRequest(agents.map((a) => a.id), parsed.details);
     return res.status(201).json({ success: true, request_id: reqRow.id, notified_agents: agents.length });
   } catch (e) { return serverError(res, e, 'createRequest'); }
@@ -226,10 +236,10 @@ export const listMyRequests = async (req, res) => {
           viewed_by: mine.filter((x) => x.status !== 'new').length,
           responses: mine.filter((x) => x.status === 'responded').map((x) => ({
             id: x.id,
-            agent_name: agentLabel(profMap.get(x.agent_id)),
+            agent_name: maskContactText(agentLabel(profMap.get(x.agent_id))),
             agent_number: profMap.get(x.agent_id)?.agent_number ?? null,
-            message: x.message, price: x.price, package_id: x.package_id, responded_at: x.responded_at,
-            offer: x.offer ?? null, client_decision: x.client_decision ?? null,
+            message: maskContactText(x.message), price: x.price, package_id: x.package_id, responded_at: x.responded_at,
+            offer: maskContactDeep(x.offer ?? null), client_decision: x.client_decision ?? null,
           })),
         };
       }),
@@ -248,7 +258,7 @@ export const decideOffer = async (req, res) => {
     if (reqRow.status !== 'open') return fail(res, 'This request is no longer open.', 409);
 
     const { data: rcp } = await supabase.from('custom_request_recipients')
-      .select('id, status, client_decision').eq('id', req.params.recipientId).eq('request_id', reqRow.id).maybeSingle();
+      .select('id, agent_id, status, client_decision').eq('id', req.params.recipientId).eq('request_id', reqRow.id).maybeSingle();
     if (!rcp || rcp.status !== 'responded') return fail(res, 'Offer not found.', 404);
     if (rcp.client_decision) return fail(res, 'You have already responded to this offer.', 409);
 
@@ -261,6 +271,12 @@ export const decideOffer = async (req, res) => {
         .update({ status: 'accepted', updated_at: now }).eq('id', reqRow.id);
       void notifyOfferAccepted(rcp.id);
     }
+    notify([rcp.agent_id], {
+      kind: 'offer',
+      title: accept ? 'Your offer was accepted' : 'Your offer was declined',
+      body: accept ? 'The pilgrim accepted your custom package offer.' : 'The pilgrim declined your custom package offer.',
+      route: `/agent/requests/${rcp.id}`,
+    });
     return res.json({ success: true });
   } catch (e) { return serverError(res, e, 'decideOffer'); }
 };
@@ -401,6 +417,14 @@ export const respond = async (req, res) => {
         message,
         price: !decline && price > 0 ? price : null,
       }).catch((e) => logger.error('Guest reply notification failed', { error: e?.message, requestId: rcp.request_id }));
+    }
+    if (reqRow.client_id && !decline) {
+      notify([reqRow.client_id], {
+        kind: 'offer',
+        title: 'New offer for your custom package',
+        body: `${maskContactText(agentName) || 'An agent'} sent you an offer.`,
+        route: '/custom-requests',
+      });
     }
     if (reqRow.client_id) {
       notifyClientOfReply({
@@ -579,6 +603,7 @@ export const createGuestRequest = async (req, res) => {
       throw rcpErr;
     }
 
+    notifyAgentsOfRequest(agents);
     void notifyNewCustomRequest(agents.map((a) => a.id), parsed.details);
     return res.status(201).json({
       success: true, request_id: reqRow.id, ref: refCode(reqRow.id), notified_agents: agents.length,

@@ -1,4 +1,4 @@
-import supabase from '../../config/supabase.js';
+import { supabaseAdmin as supabase } from '../../config/supabase.js';
 import { deleteResourceFromR2 } from './r2ResourceUpload.js';
 
 export const handleDatabaseError = (res, error) => {

@@ -9,6 +9,7 @@ import { verifySupabaseConnection } from './config/supabase.js';
 import securityMiddleware from './middleware/security.middleware.js';
 import { handleValidationErrors } from './middleware/validation.middleware.js';
 import authRoutes from './routes/auth.routes.js';
+import devicesRoutes from './routes/devices.routes.js';
 import documentRoutes from './routes/document.routes.js';
 import inquiriesRoutes, { publicRouter as inquiriesPublicRoutes } from './routes/inquiries.routes.js';
 import packagesRoutes    from './routes/packages/packages.route.js';
@@ -51,6 +52,7 @@ import savingsRoutes from './routes/savings.routes.js';
 import savingsAdminRoutes from './routes/savings.admin.routes.js';
 import { authenticateSuperadmin } from './routes/superadmin_routes.js';
 import { startSavingsReconcileJob } from './jobs/savingsReconcile.job.js';
+import { startMpesaReconcileJob } from './jobs/mpesaReconcile.job.js';
 const router = express.Router();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -242,6 +244,7 @@ app.get('/cors-test', (req, res) => {
 // API ROUTES
 // ===========================================
 app.use('/api/auth', authRoutes);
+app.use('/api/devices', devicesRoutes);
 app.use('/api/documents', documentRoutes);
 app.use('/api/packages', packagesRoutes);
 // Guest (unauthenticated) custom-request routes must be reachable without a
@@ -428,6 +431,7 @@ const server = app.listen(PORT, '0.0.0.0', async () => {
   startPackageActivationJob();
   startAgentPackageReminderJob();
   startSavingsReconcileJob();
+  startMpesaReconcileJob();
   startSafaricomPayoutJob();   // no-op unless SAFARICOM_AUTO_PAYOUTS_ENABLED=true
   startDepositPlansJob();      // deposit-plan reconcile (5 min) + overdue/reminders (daily 09:00 EAT)
   startWhatsAppTemplateSync(); // loads dashboard-created template SIDs; re-checks ones in WhatsApp review (5 min)

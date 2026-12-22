@@ -14,7 +14,8 @@
 // payout cost is Umrah Market's, out of the 6%. Separate from the legacy /api/payments/mpesa flow,
 // which is left untouched.
 import { supabaseAdmin } from '../config/supabase.js';
-import { stkPush, stkQuery } from '../services/Mpesaservice.js';
+import { stkPush } from '../services/Mpesaservice.js';
+import { queryStkOutcome, whenConfirmed } from '../services/mpesaConfirmation.service.js';
 import { createBookingMessage } from './messagesController.js';
 import { sendBookingReceiptEmail } from '../services/bookingReceipt.service.js';
 import { prepareBookingCheckout, CheckoutError } from '../services/payments/bookingCheckout.js';
@@ -42,7 +43,10 @@ const PAYMENT_SELECT =
 
 const maxTxnKes = () => Number(process.env.MPESA_MAX_TXN_KES ?? 250000);
 const isProduction = () => (process.env.MPESA_ENV || 'sandbox').toLowerCase() === 'production';
-const callerIp = (req) => (req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '').split(',')[0].trim();
+// The first X-Forwarded-For entry is whatever the caller wrote. req.ip follows
+// 'trust proxy' and is the address our own proxy saw. The allowlist is only a
+// first filter: results are still confirmed with Safaricom (see callback).
+const callerIp = (req) => String(req.ip || req.socket?.remoteAddress || '').replace(/^::ffff:/, '');
 const fromSafaricom = (req) => !isProduction() || SAFARICOM_IPS.has(callerIp(req));
 
 function collectionCallbackUrl() {
@@ -272,11 +276,15 @@ export const callback = async (req, res) => {
       .maybeSingle();
     if (!payment) return res.json(ACK);
 
+    // Anyone can POST a callback, so its result is only a hint. What counts is
+    // Safaricom's answer to our own authenticated STK query. The receipt number
+    // is kept for the record only; the amount is the one we pushed.
     const meta = Object.fromEntries((cb.CallbackMetadata?.Item || []).map((i) => [i.Name, i.Value]));
-    await applyStkResult(payment, {
-      resultCode: cb.ResultCode, resultDesc: cb.ResultDesc,
-      mpesaRef: meta.MpesaReceiptNumber || null, amount: meta.Amount ?? null,
-    });
+    await whenConfirmed(cb.CheckoutRequestID, meta.MpesaReceiptNumber || null, (outcome, receipt) =>
+      applyStkResult(payment, {
+        resultCode: outcome.code, resultDesc: outcome.desc,
+        mpesaRef: outcome.state === 'success' ? receipt : null,
+      }));
   } catch (err) {
     console.error('[safaricom] callback error', { error: err.message });
   }
@@ -304,10 +312,10 @@ export const status = async (req, res) => {
     // Callback not here yet: ask Safaricom directly (after a short grace period).
     const ageSec = (Date.now() - new Date(payment.created_at).getTime()) / 1000;
     if (ageSec > 15) {
-      let q = null;
-      try { q = await stkQuery(checkoutRequestId); } catch { /* still on the PIN prompt */ }
-      if (q) {
-        const r = await applyStkResult(payment, { resultCode: q.ResultCode ?? q.resultCode, resultDesc: q.ResultDesc ?? q.resultDesc });
+      // "Still processing" codes stay pending: failing them could lose a real payment.
+      const q = await queryStkOutcome(checkoutRequestId);
+      if (q.state !== 'pending') {
+        const r = await applyStkResult(payment, { resultCode: q.code, resultDesc: q.desc });
         if (r.outcome === 'SUCCESS' || r.outcome === 'ALREADY') return done();
         if (r.outcome === 'FAILED') return res.json({ success: true, status: 'FAILED', message: 'The M-Pesa payment was not completed.' });
       }

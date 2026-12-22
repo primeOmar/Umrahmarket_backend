@@ -1,5 +1,7 @@
 // controllers/messagesController.js
 import { supabaseAdmin } from '../config/supabase.js';
+import { maskContactText } from '../services/contactRedaction.service.js';
+import { notify } from '../services/push.service.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Create Automated Booking Message (Internal)
@@ -7,27 +9,41 @@ import { supabaseAdmin } from '../config/supabase.js';
 // ─────────────────────────────────────────────────────────────────────────────
 export const createBookingMessage = async (bookingId, clientId, agentId, packageName) => {
   try {
-    // Fetch package details for hotel info
-    const { data: packageData } = await supabaseAdmin
-      .from('packages')
-      .select('makkah_hotel_name, madinah_hotel_name, agent_name')
-      .eq('created_by', agentId)
-      .single();
+    // The hotels of the booked package. Looking the package up by agent failed
+    // for any agent with more than one package, and the message then named
+    // hotels that were never offered.
+    const { data: bookingRow } = await supabaseAdmin
+      .from('bookings')
+      .select('package_id')
+      .eq('id', bookingId)
+      .maybeSingle();
+    const { data: packageData } = bookingRow?.package_id
+      ? await supabaseAdmin
+        .from('packages')
+        .select('makkah_hotel_name, madinah_hotel_name, agent_name')
+        .eq('id', bookingRow.package_id)
+        .maybeSingle()
+      : { data: null };
 
     const agentDisplayName = packageData?.agent_name || 'Your Umrah Agent';
+    const safePackageName = maskContactText(packageName);
+    const makkahHotel = maskContactText(packageData?.makkah_hotel_name);
+    const madinahHotel = maskContactText(packageData?.madinah_hotel_name);
+    const hotelLines = [
+      makkahHotel && `• Makkah: ${makkahHotel}`,
+      madinahHotel && `• Madinah: ${madinahHotel}`,
+    ].filter(Boolean);
 
     // ── Automated welcome message FROM agent TO client ──────────────────────
     const welcomeMessage =
       `✨ Booking Confirmed! ✨\n\n` +
-      `Assalamu Alaikum! Thank you for booking *${packageName}*. May Allah bless your journey. 🙏\n\n` +
+      `Assalamu Alaikum! Thank you for booking *${safePackageName}*. May Allah bless your journey. 🙏\n\n` +
       `📋 Booking Reference: ${bookingId}\n\n` +
       `🕌 What happens next?\n` +
       `• Our team will reach out within 24 hours\n` +
       `• You'll receive visa & travel documents guidance\n` +
       `• Feel free to ask any questions about your Umrah journey right here\n\n` +
-      `🏨 Hotel Details:\n` +
-      `• Makkah: ${packageData?.makkah_hotel_name || '5-Star Hotel Near Haram'}\n` +
-      `• Madinah: ${packageData?.madinah_hotel_name || '5-Star Hotel Near Masjid Nabawi'}\n\n` +
+      (hotelLines.length ? `🏨 Hotel Details:\n${hotelLines.join('\n')}\n\n` : '') +
       `Need urgent help? Reply to this message anytime.\n\n` +
       `Barakallahu feekum! 🤲`;
 
@@ -69,6 +85,19 @@ export const createBookingMessage = async (bookingId, clientId, agentId, package
       });
 
     if (agentMsgError) throw agentMsgError;
+
+    notify([clientId], {
+      kind: 'booking',
+      title: 'Booking confirmed',
+      body: `Your payment for ${safePackageName} was received. Your agent will be in touch.`,
+      route: '/bookings',
+    });
+    notify([agentId], {
+      kind: 'booking',
+      title: 'New booking',
+      body: `A pilgrim booked ${safePackageName}.`,
+      route: '/agent/clients',
+    });
 
     
     return true;
@@ -131,14 +160,25 @@ export const sendMessage = async (req, res) => {
         sender_type: isClient ? 'client' : 'agent',
         client_id:   booking.user_id,
         agent_id:    agentId,           // now reliably set
-        message:     message.trim(),
-        image_urls:  imageUrls || [],
+        // Masked when stored, because the chat also receives rows straight from the database.
+        message:     isClient ? String(message).trim() : maskContactText(String(message).trim()),
+        // Agent image links cannot be checked (the site's chat upload is still a placeholder).
+        image_urls:  isClient ? imageUrls || [] : [],
         created_at:  new Date().toISOString(),
       })
       .select()
       .single();
 
     if (error) throw error;
+
+    // The text itself stays in the app: notifications show on locked screens.
+    const about = maskContactText(pkg.name) || 'your trip';
+    notify([isClient ? agentId : booking.user_id], {
+      kind: 'message',
+      title: 'New message',
+      body: isClient ? `A pilgrim wrote about ${about}.` : `Your agent wrote about ${about}.`,
+      route: `/chat/${bookingId}`,
+    });
 
     return res.json({ success: true, message: newMessage });
   } catch (err) {
@@ -220,7 +260,10 @@ export const getMessages = async (req, res) => {
 
     return res.json({
       success: true,
-      messages: messages || [],
+      messages: (messages || []).map((m) =>
+        isClient && m.sender_id !== userId
+          ? { ...m, message: maskContactText(m.message), image_urls: [] }
+          : m),
       currentUserId: userId,
       agentName: pkg?.agent_name || 'Agent',
       packageName: pkg?.name || 'Package',

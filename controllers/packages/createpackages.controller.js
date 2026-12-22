@@ -1,5 +1,6 @@
-import supabase from '../../config/supabase.js';
-import { deleteImagesFromR2 } from '../../middleware/uploads/Uploadtocloudflare.js';
+import { supabaseAdmin as supabase } from '../../config/supabase.js';
+import { deleteImagesFromR2, keepableImageUrls } from '../../middleware/uploads/Uploadtocloudflare.js';
+import { maskContactText } from '../../services/contactRedaction.service.js';
 import { maskContactDetails } from '../../lib/contactRedaction.js';
 import { normaliseName, ramadanPackageName, locationLabelFor } from '../../utils/packageNaming.js';
 import { ramadanInfo } from '../../utils/ramadan.js';
@@ -16,14 +17,15 @@ const ALLOWED_TYPES     = ['umrah', 'hajj'];
 const ALLOWED_LOCATIONS = ['makkah', 'makkah_madinah', 'makkah_madinah_jeddah'];
 
 export function sanitizeText(value = '', maxLen = 120) {
-  return String(value)
+  const clean = String(value)
     .replace(/\0/g, '')
     .replace(/<[^>]*>/g, '')
     .replace(/&(?:#x?[\da-f]+|[a-z]+);/gi, '')
     .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '')
     .replace(/[ \t]+/g, ' ')
-    .trimStart()
-    .slice(0, maxLen);
+    .trimStart();
+  // Masked before cutting, or the cut could leave most of a phone number readable.
+  return maskContactText(clean).slice(0, maxLen);
 }
 
 export function sanitizeNumber(value) {
@@ -336,7 +338,7 @@ const madinah_hotel_distance = sanitizeText(req.body.madinah_hotel_distance, 30)
 
   // existing_image_urls carries over photos when duplicating a package;
   // req.imageUrls is whatever uploadImagesToR2 just uploaded fresh.
-  const keptImageUrls = await filterKeptImageUrls(parseImageUrls(req.body.existing_image_urls), req.user?.id);
+  const keptImageUrls = keepableImageUrls(parseImageUrls(req.body.existing_image_urls), userId);
   const uploadedUrls  = Array.isArray(req.imageUrls) ? req.imageUrls : [];
   const image_urls    = [...keptImageUrls, ...uploadedUrls].slice(0, 10);
 
@@ -530,7 +532,7 @@ export const updatePackage = async (req, res) => {
   const city_hotels = sanitizeCityHotels(req.body.city_hotels, cities);
   const needsMadinah = cities.includes('madinah') || (location && location !== 'makkah');
 
-  const keptImageUrls = await filterKeptImageUrls(parseImageUrls(req.body.existing_image_urls), userId);
+  const keptImageUrls = keepableImageUrls(parseImageUrls(req.body.existing_image_urls), userId, existing.image_urls);
   const uploadedUrls  = Array.isArray(req.imageUrls) ? req.imageUrls : [];
   const image_urls    = [...keptImageUrls, ...uploadedUrls].slice(0, 10);
 
@@ -617,7 +619,7 @@ export const updatePackage = async (req, res) => {
     const previousUrls = Array.isArray(existing.image_urls) ? existing.image_urls : [];
     const removedUrls = previousUrls.filter((u) => !image_urls.includes(u));
     if (removedUrls.length > 0) {
-      deleteImagesFromR2(removedUrls).catch(() => {});
+      deleteImagesFromR2(removedUrls, userId).catch(() => {});
     }
 
     // Suspended package edited: mark it ready for review (shown in Superadmin → Packages).
@@ -686,7 +688,7 @@ export const deletePackage = async (req, res) => {
     // Row is gone either way at this point — cleanup is best-effort and
     // shouldn't turn into a failed response if R2 hiccups.
     if (Array.isArray(existing.image_urls) && existing.image_urls.length > 0) {
-      deleteImagesFromR2(existing.image_urls).catch(() => {});
+      deleteImagesFromR2(existing.image_urls, userId).catch(() => {});
     }
 
     return res.status(200).json({

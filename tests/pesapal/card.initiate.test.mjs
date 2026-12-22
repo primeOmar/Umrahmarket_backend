@@ -13,6 +13,20 @@ const initiate = (body = {}, user = USER) =>
 
 beforeEach(() => resetAll());
 
+// Staging only (age-pricing rule): a child seat is accepted only when the passport's
+// machine-readable lines show a child's birth date.
+const mrzDigit = (field) => {
+  const value = (c) => (c === '<' ? 0 : /\d/.test(c) ? Number(c) : c.charCodeAt(0) - 55);
+  return [...field].reduce((sum, c, i) => sum + value(c) * [7, 3, 1][i % 3], 0) % 10;
+};
+const mrz = (dob, number) =>
+  `P<KENTEST<<TRAVELER\n${number}${mrzDigit(number)}KEN${dob}${mrzDigit(dob)}F3001011`;
+const giveBirthDates = (...dobs) => {
+  db.table('passport_verifications').forEach((row, i) => {
+    row.mrz_raw = mrz(dobs[i], `A1234567${i}`);
+  });
+};
+
 test('KES order: server-side price × sell rate, Pesapal payload and PENDING row', async () => {
   seedPackage();
   seedPassports(1);
@@ -47,6 +61,7 @@ test('KES order: server-side price × sell rate, Pesapal payload and PENDING row
 test('USD order submits the USD list price with no FX margin', async () => {
   seedPackage();
   seedPassports(2);
+  giveBirthDates('800101', '200101');   // an adult and a child
   const res = await initiate({ currency: 'usd', travelers: { adult: 1, child: 1 } });
   assert.equal(res.statusCode, 200);
   const submit = pesapal.calls.find((c) => c.url.endsWith('SubmitOrderRequest'));

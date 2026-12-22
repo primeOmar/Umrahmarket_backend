@@ -38,6 +38,20 @@ export const supabase = createClient(
   supabaseOptions
 );
 
+// One client per auth operation. supabase-js keeps the signed-in session on
+// the client instance (even with persistSession: false), so signing in on a
+// shared client makes every later request act as that user.
+export const createAuthClient = () =>
+  createClient(config.supabase.url, config.supabase.anonKey, {
+    ...supabaseOptions,
+    auth: {
+      ...supabaseOptions.auth,
+      autoRefreshToken: false,
+      persistSession: false,
+      detectSessionInUrl: false,
+    },
+  });
+
 // Create admin client with service role key (use carefully!)
 export const supabaseAdmin = config.supabase.serviceRoleKey
   ? createClient(config.supabase.url, config.supabase.serviceRoleKey, {

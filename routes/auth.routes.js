@@ -2,7 +2,7 @@ import express from 'express';
 import crypto from 'crypto';
 import validatorLib from 'validator';
 import bcrypt from 'bcryptjs';
-import { supabase, supabaseAdmin } from '../config/supabase.js';
+import { supabaseAdmin, createAuthClient } from '../config/supabase.js';
 import { createClient } from '@supabase/supabase-js';
 import config from '../config/security.config.js';
 import { sendVerificationEmail, sendPasswordResetEmail } from '../services/email.service.js';
@@ -21,6 +21,7 @@ import {
   validatePasswordReset,
 } from '../middleware/validation.middleware.js';
 import { authRateLimiter } from '../middleware/security.middleware.js';
+import { deleteAccount, isDeletedProfile } from '../services/accountDeletion.service.js';
 import {
   generateAccessToken,
   generateRefreshToken,
@@ -202,7 +203,7 @@ router.post(
         signUpOptions.emailRedirectTo = `${FRONTEND_BASE_URL}/verify-email`;
       }
 
-      const { data: authData, error: authError } = await supabase.auth.signUp({
+      const { data: authData, error: authError } = await createAuthClient().auth.signUp({
         email,
         password,
         options: signUpOptions,
@@ -365,7 +366,7 @@ router.post(
         });
       }
       
-      const { data: authData, error: authError } = await supabase.auth.signUp({
+      const { data: authData, error: authError } = await createAuthClient().auth.signUp({
         email,
         password,
         options: {
@@ -553,7 +554,7 @@ router.post(
         });
       }
 
-      const { data, error } = await supabase.auth.signInWithPassword({
+      const { data, error } = await createAuthClient().auth.signInWithPassword({
         email,
         password,
       });
@@ -607,8 +608,10 @@ router.post(
             first_name: meta.firstName || meta.first_name || '',
             last_name:  meta.lastName || meta.last_name || '',
             phone:      meta.phone || null,
-            role:       meta.role || 'client',
-            approved:   meta.approved ?? true,
+            // user_metadata is user-editable: it may never grant approval or
+            // any role beyond what public registration already offers.
+            role:       meta.role === 'agent' ? 'agent' : 'client',
+            approved:   meta.role !== 'agent',
             email_verified: true, // legacy/pre-existing account — don't retroactively nag
             created_at: new Date().toISOString(),
           }, { onConflict: 'id' })
@@ -692,26 +695,34 @@ router.post(
 );
 
 // ===========================================
-// 4. GOOGLE OAUTH LOGIN
+// 4. GOOGLE AND APPLE SIGN-IN
 // ===========================================
-router.post('/google', authRateLimiter, async (req, res) => {
+const SOCIAL = { google: 'Google', apple: 'Apple' };
+const cleanName = (value) => (typeof value === 'string' ? value.trim().slice(0, 60) : '');
+
+/** Supabase checks the provider's token; a nonce is required for Apple. */
+const checkSocialToken = (provider, body) => createAuthClient().auth.signInWithIdToken({
+  provider,
+  token: body.idToken,
+  ...(typeof body.nonce === 'string' && body.nonce && { nonce: body.nonce }),
+});
+
+const socialLogin = (provider) => async (req, res) => {
+  const label = SOCIAL[provider];
   try {
     const { idToken } = req.body;
 
-    if (!idToken) {
+    if (!idToken || typeof idToken !== 'string') {
       return res.status(400).json({
         success: false,
         error: 'idToken is required',
       });
     }
 
-    const { data, error } = await supabase.auth.signInWithIdToken({
-      provider: 'google',
-      token: idToken,
-    });
+    const { data, error } = await checkSocialToken(provider, req.body);
 
     if (error) {
-      logger.error('Google login failed', { error: error.message, code: error.code, ip: req.ip });
+      logger.error(`${label} login failed`, { error: error.message, code: error.code, ip: req.ip });
       return res.status(400).json({ success: false, error: error.message });
     }
 
@@ -719,27 +730,55 @@ router.post('/google', authRateLimiter, async (req, res) => {
 
     if (data.user) {
       const meta      = data.user.user_metadata || {};
-      const fullName  = meta.full_name || meta.name || '';
+      // Apple shares the name once, on the first sign-in, with the app only.
+      const sentName  = [cleanName(req.body.firstName), cleanName(req.body.lastName)].filter(Boolean).join(' ');
+      const fullName  = meta.full_name || meta.name || (provider === 'apple' ? sentName : '');
       const nameParts = fullName.trim().split(' ');
 
-      // FIX Bug 4: check upsert error — silent failure here causes dummy-user sessions
-      const { data: upsertedProfile, error: googleProfileError } = await supabaseAdmin
+      const profileFields = 'role, agent_number, company_name, first_name, last_name, approved, email_verified, logo_url, phone';
+
+      const { data: existingProfile, error: lookupError } = await supabaseAdmin
         .from('profiles')
-        .upsert({
-          id:         data.user.id,
-          email:      data.user.email,
-          first_name: nameParts[0] || '',
-          last_name:  nameParts.slice(1).join(' ') || '',
-          role:       meta.role || 'client',
-          approved:   true,
-          email_verified: true, // Google already verified this address
-          created_at: new Date().toISOString(),
-        }, { onConflict: 'id' })
-        .select('role, agent_number, company_name, first_name, last_name, approved, email_verified, logo_url, phone')
-        .single();
+        .select('role')
+        .eq('id', data.user.id)
+        .maybeSingle();
+
+      if (lookupError) {
+        logger.error(`${label} login: profile lookup failed`, { error: lookupError.message, userId: data.user.id });
+        return res.status(500).json({ success: false, error: 'Login failed. Please try again.' });
+      }
+
+      const identity = {
+        email:      data.user.email,
+        // A later sign-in without a name never blanks the one already saved.
+        ...(nameParts[0] && { first_name: nameParts[0] }),
+        ...(nameParts.length > 1 && { last_name: nameParts.slice(1).join(' ') }),
+        email_verified: true, // the provider already verified this address
+      };
+
+      // role and approval come only from the database. user_metadata is
+      // editable by the user, and signing in must never approve an agent.
+      const write = existingProfile
+        ? supabaseAdmin
+            .from('profiles')
+            .update({ ...identity, ...(existingProfile.role === 'client' && { approved: true }) })
+            .eq('id', data.user.id)
+        : supabaseAdmin
+            .from('profiles')
+            .upsert({
+              id: data.user.id,
+              first_name: '',
+              last_name: '',
+              ...identity,
+              role: 'client',
+              approved: true,
+              created_at: new Date().toISOString(),
+            }, { onConflict: 'id' });
+
+      const { data: upsertedProfile, error: googleProfileError } = await write.select(profileFields).single();
 
       if (googleProfileError) {
-        logger.error('Google login: failed to upsert profile', {
+        logger.error(`${label} login: failed to upsert profile`, {
           error: googleProfileError.message,
           userId: data.user.id,
         });
@@ -773,11 +812,11 @@ router.post('/google', authRateLimiter, async (req, res) => {
       maxAge: 7 * 24 * 60 * 60 * 1000,
     });
 
-    logAuthAttempt(true, data.user.id, req.ip, req.get('user-agent'), { type: 'google-login' });
+    logAuthAttempt(true, data.user.id, req.ip, req.get('user-agent'), { type: `${provider}-login` });
 
     return res.json({
       success: true,
-      message: 'Google login successful',
+      message: `${label} login successful`,
       data: {
         user: {
           id:        data.user.id,
@@ -800,10 +839,14 @@ router.post('/google', authRateLimiter, async (req, res) => {
     });
 
   } catch (error) {
-    logger.error('Google login error', { error: error.message, stack: error.stack, ip: req.ip });
-    return res.status(500).json({ success: false, error: 'Google login failed. Please try again.' });
+    logger.error(`${label} login error`, { error: error.message, stack: error.stack, ip: req.ip });
+    return res.status(500).json({ success: false, error: `${label} login failed. Please try again.` });
   }
-});
+};
+
+router.post('/google', authRateLimiter, socialLogin('google'));
+// The app's Sign in with Apple (App Store rule: offered wherever Google is).
+router.post('/apple', authRateLimiter, socialLogin('apple'));
 
 
 // ===========================================
@@ -832,12 +875,17 @@ router.post('/refresh', async (req, res) => {
     // ── Re-fetch role from DB so a revoked/changed role is always authoritative ──
     const { data: profile, error: profileError } = await supabaseAdmin
       .from('profiles')
-      .select('role')
+      .select('role, email')
       .eq('id', decoded.userId)
       .single();
 
     if (profileError || !profile) {
       return res.status(401).json({ success: false, error: 'User not found' });
+    }
+    // Definitive, unlike "User not found": other phones signed in to a deleted
+    // account sign out instead of retrying.
+    if (isDeletedProfile(profile)) {
+      return res.status(401).json({ success: false, code: 'ACCOUNT_DELETED', error: 'Account deleted' });
     }
 
     const accessToken = generateAccessToken(decoded.userId, profile.role, decoded.email);
@@ -877,8 +925,6 @@ router.post('/refresh', async (req, res) => {
 // ===========================================
 router.post('/logout', verifyToken, async (req, res) => {
   try {
-    await supabase.auth.signOut();
-    
     const isProd = process.env.NODE_ENV === 'production';
     const clearOpts = { httpOnly: true, secure: isProd, sameSite: isProd ? 'none' : 'lax' };
     res.clearCookie('access_token', clearOpts);
@@ -1024,7 +1070,7 @@ router.post(
         .eq('id', authUser.id)
         .maybeSingle();
 
-      const userRole = profile?.role || authUser.user_metadata?.role || 'client';
+      const userRole = profile?.role || 'client';
       const accessToken = generateAccessToken(authUser.id, userRole, authUser.email);
       const refreshToken = generateRefreshToken(authUser.id, userRole, authUser.email);
 
@@ -1311,6 +1357,70 @@ router.get('/me', verifyToken, async (req, res) => {
       success: false,
       error: 'Failed to fetch user data',
     });
+  }
+});
+
+// ===========================================
+// 11. DELETE MY ACCOUNT
+// ===========================================
+// The account holder deletes their own account (app stores require this).
+// The password is asked again so a phone left signed in cannot do it.
+// See services/accountDeletion.service.js for what is removed and kept.
+router.post('/delete-account', authRateLimiter, verifyToken, async (req, res) => {
+  try {
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const provider = SOCIAL[req.body?.provider] && typeof req.body?.idToken === 'string' ? req.body.provider : null;
+    if (!password && !provider) {
+      return res.status(400).json({ success: false, error: 'Enter your password to delete your account.' });
+    }
+
+    const { data: profile } = await supabaseAdmin
+      .from('profiles')
+      .select('email, role')
+      .eq('id', req.userId)
+      .maybeSingle();
+    const email = profile?.email || req.user?.email;
+
+    if (provider) {
+      // Accounts made with Google or Apple have no password: a fresh sign-in
+      // with the same provider proves it is the owner. (A different, unknown
+      // account would be created by Supabase here; it has no profile and
+      // nothing is deleted for it.)
+      const { data: social, error: socialError } = await checkSocialToken(provider, req.body);
+      if (socialError || social?.user?.id !== req.userId) {
+        logSecurityEvent('Account deletion: wrong social account', { userId: req.userId, provider, ip: req.ip });
+        return res.status(401).json({
+          success: false,
+          code: 'WRONG_ACCOUNT',
+          error: `That ${SOCIAL[provider]} account is not the one signed in here.`,
+        });
+      }
+    }
+
+    const { error: passwordError } = provider
+      ? { error: null }
+      : await createAuthClient().auth.signInWithPassword({ email, password });
+    if (passwordError) {
+      logSecurityEvent('Account deletion: wrong password', { userId: req.userId, ip: req.ip });
+      return res.status(401).json({ success: false, code: 'WRONG_PASSWORD', error: 'That password is not right.' });
+    }
+
+    await deleteAccount({ userId: req.userId, role: profile?.role || req.user?.role });
+
+    const isProd = process.env.NODE_ENV === 'production';
+    const clearOpts = { httpOnly: true, secure: isProd, sameSite: isProd ? 'none' : 'lax' };
+    res.clearCookie('access_token', clearOpts);
+    res.clearCookie('refresh_token', clearOpts);
+    resetLoginAttempts(email);
+    logSecurityEvent('Account deleted', { userId: req.userId, ip: req.ip });
+
+    return res.json({ success: true, message: 'Your account has been deleted.' });
+  } catch (error) {
+    if (error.status) {
+      return res.status(error.status).json({ success: false, code: error.code, error: error.message });
+    }
+    logger.error('Account deletion error', { error: error.message, userId: req.userId });
+    return res.status(500).json({ success: false, error: 'Your account could not be deleted. Please try again later.' });
   }
 });
 

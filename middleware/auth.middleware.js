@@ -72,6 +72,9 @@ export const generateRefreshToken = (userId, userType, email) => {
 // Single source of truth so verifyToken, extractUser,
 // and requireUserType all agree on field names.
 // ─────────────────────────────────────────────
+const isDeletedProfile = (profile) =>
+  String(profile?.email ?? '').toLowerCase().endsWith('@deleted.invalid');
+
 const buildUserObject = (profile, decoded) => ({
   id:          profile.id,
   firstName:   profile.first_name,
@@ -107,11 +110,11 @@ export const verifyToken = async (req, res, next) => {
 
     const { data: profile, error } = await supabaseAdmin
       .from('profiles')
-      .select('id, first_name, last_name, role, company_name, agent_number, approved, phone')
+      .select('id, first_name, last_name, role, company_name, agent_number, approved, phone, email')
       .eq('id', decoded.userId)
       .single();
 
-    if (error || !profile) {
+    if (error || !profile || isDeletedProfile(profile)) {
       return res.status(401).json({ success: false, error: 'User not found' });
     }
 

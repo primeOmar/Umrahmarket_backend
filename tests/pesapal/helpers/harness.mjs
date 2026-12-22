@@ -230,12 +230,15 @@ mock.module(APP('services/currency.service.js'), {
 });
 
 // Savings controller dependencies (only the PesaPal settle path is exercised).
+let stkSequence = 0;
 mock.module(APP('services/Mpesaservice.js'), {
   namedExports: {
     stkPush: async (args) => {
       mpesa.pushes.push(args);
       if (mpesa.pushError) throw mpesa.pushError;
-      const n = mpesa.pushes.length;
+      // Unique across tests, like Safaricom's: a checkout still awaiting confirmation
+      // in one test must not be mistaken for a new one in the next.
+      const n = ++stkSequence;
       return { CheckoutRequestID: `ws_CO_TEST_${n}`, MerchantRequestID: `MR_TEST_${n}`, ResponseCode: '0' };
     },
     stkQuery: async (id) => {

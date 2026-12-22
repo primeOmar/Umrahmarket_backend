@@ -1,13 +1,19 @@
 import multer from 'multer';
+import { PRIVATE_BUCKET } from '../../config/privateBucket.js';
 import { S3Client, PutObjectCommand, DeleteObjectsCommand } from '@aws-sdk/client-s3';
 import { fileTypeFromBuffer } from 'file-type';
 import crypto from 'crypto';
 import path from 'path';
 import logger, { logFileUpload, logSuspiciousActivity } from '../../config/logger.js';
+// Package photos use live's redactContactDetails below; office photos and
+// logos (documents upload) still go through staging's redactPhoto.
+import { PhotoCheckError, redactPhoto } from '../../services/photoRedaction.service.js';
 import { redactContactDetails } from '../../lib/contactRedaction.js';
 
 // Blur contact / payment details in public package photos. On by default;
 // PACKAGE_IMAGE_REDACTION=off is an emergency switch only.
+// What sharp/libvips say about a file that is not a readable image.
+const UNREADABLE_IMAGE = /corrupt|premature end|Input buffer|unsupported image format|bad seek|not a known file format|VipsJpeg|pngload|webpload|heifload/i;
 const PACKAGE_IMAGE_REDACTION = String(process.env.PACKAGE_IMAGE_REDACTION || 'on').toLowerCase() !== 'off';
 
 /**
@@ -83,11 +89,40 @@ export const parseFormData = (req, res, next) => {
   });
 };
 
-// Step 2 — upload images to R2 under packages/
+const photoCheckFailed = (res, error) =>
+  res.status(error.status).json({ success: false, error: error.message, message: error.message });
+
+/**
+ * Photos already stored that an agent may attach again (edit, duplicate, batch). Anything else
+ * would publish a picture that was never checked, for example a flyer hosted elsewhere.
+ */
+export const keepableImageUrls = (urls, ownerId, alreadyOnPackage = []) => {
+  const prefix = `${PUBLIC_URL}/packages/${ownerId}/`;
+  return (urls || []).filter((url) =>
+    typeof url === 'string' && (
+      (alreadyOnPackage || []).includes(url) ||
+      (!!PUBLIC_URL && url.startsWith(prefix) && /^[\w-]+\.(jpe?g|png|webp)$/i.test(url.slice(prefix.length)))
+    ));
+};
+
+// Reading a photo takes seconds of CPU: agents only, one upload each at a time.
+const checking = new Set();
+
+// Step 2 — check, redact and upload images to R2 under packages/
 export const uploadImagesToR2 = async (req, res, next) => {
+  let claimed = false;
   try {
     const files = req.files ?? [];
     if (files.length === 0) { req.imageUrls = []; req.imageRedactions = []; return next(); }
+
+    if (req.user?.role !== 'agent') {
+      return res.status(403).json({ success: false, error: 'Only agents can upload package photos.' });
+    }
+    if (checking.has(req.userId)) {
+      return res.status(429).json({ success: false, error: 'Your previous photos are still being checked. Please wait a moment.' });
+    }
+    checking.add(req.userId);
+    claimed = true;
 
     const urls = [];
     const ready = []; // { body, mime, ext } — every file is checked and cleaned before ANY upload
@@ -131,6 +166,15 @@ export const uploadImagesToR2 = async (req, res, next) => {
           }
         });
       } catch (err) {
+        // A file that cannot be decoded will never pass: say so, rather than
+        // "try again in a minute", which is only true when the scanner failed.
+        if (UNREADABLE_IMAGE.test(String(err?.message))) {
+          logger.warn('Package photo could not be read', { error: err.message, userId: req.userId });
+          return res.status(400).json({
+            success: false,
+            error: 'One of the photos could not be opened. Please choose another photo.',
+          });
+        }
         logger.error('Package image contact scan failed', { error: err.message, userId: req.userId });
         return res.status(503).json({
           success: false,
@@ -160,8 +204,11 @@ export const uploadImagesToR2 = async (req, res, next) => {
     next();
 
   } catch (error) {
+    if (error instanceof PhotoCheckError) return photoCheckFailed(res, error);
     logger.error('R2 image upload failed', { error: error.message, userId: req.userId });
     return res.status(500).json({ success: false, error: 'Image upload failed. Please try again.' });
+  } finally {
+    if (claimed) checking.delete(req.userId);
   }
 };
 
@@ -172,11 +219,15 @@ export const uploadImagesToR2 = async (req, res, next) => {
 // delete. Best-effort: never throws — a dangling R2 object after a DB write
 // has already succeeded is a much smaller problem than a failed API response,
 // so callers should fire this and log, not await-and-fail on it.
-export const deleteImagesFromR2 = async (urls = []) => {
+export const deleteImagesFromR2 = async (urls = [], ownerId) => {
+  if (!ownerId) return { deleted: 0, failed: 0 };
+  const ownPrefix = `packages/${ownerId}/`;
   const prefix = `${PUBLIC_URL}/`;
   const keys = (urls || [])
     .filter((u) => typeof u === 'string' && u.startsWith(prefix))
-    .map((u) => u.slice(prefix.length));
+    .map((u) => u.slice(prefix.length))
+    // image_urls is client-supplied, so it can name any object in the bucket.
+    .filter((key) => key.startsWith(ownPrefix) && !key.includes('..'));
 
   if (keys.length === 0) return { deleted: 0, failed: 0 };
 
@@ -271,10 +322,10 @@ export const uploadDocumentsToR2 = async (req, res, next) => {
       const uploadedUrls = [];
 
       for (const file of fileList) {
-      const buffer = file.buffer;
+      let buffer = file.buffer;
 
       // ── Deep MIME check ────────────────────────────────────────────────
-      const detected = await fileTypeFromBuffer(buffer);
+      let detected = await fileTypeFromBuffer(buffer);
 
       // PDFs: file-type detects as 'application/pdf'
       // Images: jpeg / png / webp
@@ -306,6 +357,13 @@ export const uploadDocumentsToR2 = async (req, res, next) => {
         });
       }
 
+      // Office photos are shown on the public agent profile. Other documents are never altered.
+      if (docKey === 'office_photo' && IMAGE_MIMES.includes(detected.mime)) {
+        const photo = await redactPhoto(buffer);
+        buffer = photo.buffer;
+        detected = { mime: photo.mime, ext: photo.ext.slice(1) };
+      }
+
       // ── Generate safe R2 key ───────────────────────────────────────────
       // Pattern: documents/{agentId}/{docType}/{timestamp}-{random}.{ext}
       const uid = crypto.randomBytes(16).toString('hex');
@@ -314,7 +372,7 @@ export const uploadDocumentsToR2 = async (req, res, next) => {
 
       // ── Upload to R2 ──────────────────────────────────────────────────
       await R2.send(new PutObjectCommand({
-        Bucket:      BUCKET,
+        Bucket:      PRIVATE_BUCKET,
         Key:         key,
         Body:        buffer,
         ContentType: detected.mime,
@@ -338,6 +396,7 @@ export const uploadDocumentsToR2 = async (req, res, next) => {
     next();
 
   } catch (error) {
+    if (error instanceof PhotoCheckError) return photoCheckFailed(res, error);
     logger.error('R2 document upload failed', { error: error.message, userId: req.userId });
     return res.status(500).json({ success: false, error: 'Document upload failed. Please try again.' });
   }

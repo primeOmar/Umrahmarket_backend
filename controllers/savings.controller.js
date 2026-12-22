@@ -21,6 +21,7 @@
 // Kenyan cards pay the amount; international cards pay +INTL_CARD_SURCHARGE_PCT
 // on top (told before paying); the pilgrim is credited the amount.
 
+import { maskContactText } from '../services/contactRedaction.service.js';
 import axios from 'axios';
 import { supabaseAdmin } from '../config/supabase.js';
 import logger from '../config/logger.js';
@@ -34,6 +35,7 @@ import { sendBookingReceiptEmail } from '../services/bookingReceipt.service.js';
 import { computeBookingAmount, deriveClientCountry } from '../services/pricing.service.js';
 import { usdToKes } from '../services/currency.service.js';
 import { isPackageExpired } from '../utils/packageExpiry.js';
+import { classifyStkResult, whenConfirmed } from '../services/mpesaConfirmation.service.js';
 import { extractPassport, compareWithInput } from '../lib/passportOcr.js';
 import { uploadPassportBuffer } from '../middleware/uploads/PassportUpload.js';
 import {
@@ -182,7 +184,7 @@ export async function settleMpesaTx(tx) {
     await creditDeposit(tx.id, { resultCode: '0', resultDesc: desc || 'Confirmed via STK query' });
     return 'SUCCESS';
   }
-  if (rc === '') return 'PENDING';
+  if (classifyStkResult(rc) === 'pending') return 'PENDING';
   const status = rc === '1032' ? 'CANCELLED' : 'FAILED';
   await markTx(tx.id, { status, result_code: rc, result_desc: desc });
   return status;
@@ -810,34 +812,23 @@ export const mpesaCallback = async (req, res) => {
       return ack();
     }
 
-    const resultCode = Number(cb.ResultCode);
-    if (resultCode !== 0) {
-      await markTx(tx.id, {
-        status: resultCode === 1032 ? 'CANCELLED' : 'FAILED',
-        result_code: String(cb.ResultCode),
-        result_desc: cb.ResultDesc,
-      });
-      return ack();
-    }
+    if (tx.status === 'SUCCESS' && tx.mpesa_ref) return ack();
 
-    const meta = {};
-    (cb.CallbackMetadata?.Item || []).forEach((i) => { meta[i.Name] = i.Value; });
-    const paid = Number(meta.Amount);
-    if (Number.isFinite(paid) && Math.abs(paid - Number(tx.amount_kes)) > 1) {
-      await markTx(tx.id, {
-        status: 'FAILED',
-        mpesa_ref: meta.MpesaReceiptNumber || null,
-        result_desc: `Amount mismatch: paid ${paid}`,
-        metadata: { ...(tx.metadata || {}), paid_amount: paid },
-      }, { onlyIfPending: false });
-      logger.error('[savings] M-Pesa amount mismatch — needs manual review', { txId: tx.id, expected: tx.amount_kes, paid });
-      return ack();
-    }
+    const items = Array.isArray(cb.CallbackMetadata?.Item) ? cb.CallbackMetadata.Item : [];
+    const receipt = items.find((i) => i?.Name === 'MpesaReceiptNumber')?.Value;
 
-    await creditDeposit(tx.id, {
-      mpesaRef: meta.MpesaReceiptNumber ? String(meta.MpesaReceiptNumber) : null,
-      resultCode: '0',
-      resultDesc: cb.ResultDesc,
+    // The amount was fixed when we sent the push, so Safaricom confirming this
+    // checkout id confirms the amount. Nothing else in the body is trusted.
+    await whenConfirmed(cb.CheckoutRequestID, receipt ? String(receipt) : '', async (outcome, ref) => {
+      if (outcome.state === 'failed') {
+        await markTx(tx.id, {
+          status: outcome.code === '1032' ? 'CANCELLED' : 'FAILED',
+          result_code: outcome.code,
+          result_desc: outcome.desc,
+        });
+      } else {
+        await creditDeposit(tx.id, { mpesaRef: ref || null, resultCode: '0', resultDesc: outcome.desc });
+      }
     });
     return ack();
   } catch (err) {
@@ -933,15 +924,15 @@ export const listPackages = async (req, res) => {
       const amountKes = usdToKes(calc.totalUSD, quote.sellRate);
       list.push({
         id: pkg.id,
-        name: pkg.name,
-        agentName: pkg.agent_name,
+        name: maskContactText(pkg.name),
+        agentName: maskContactText(pkg.agent_name),
         agentId: pkg.created_by,
         type: pkg.type,
         duration: pkg.duration,
         availableFrom: pkg.available_from,
         image: Array.isArray(pkg.image_urls) ? pkg.image_urls[0] || null : null,
-        makkahHotel: pkg.makkah_hotel_name,
-        madinahHotel: pkg.madinah_hotel_name,
+        makkahHotel: maskContactText(pkg.makkah_hotel_name),
+        madinahHotel: maskContactText(pkg.madinah_hotel_name),
         includesMeals: hasMeals(pkg),
         priceUsd: calc.totalUSD,
         priceKes: amountKes,

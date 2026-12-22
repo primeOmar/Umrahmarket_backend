@@ -1,12 +1,13 @@
 import { randomUUID } from 'crypto';
-import supabase from '../../config/supabase.js';
+import { supabaseAdmin as supabase } from '../../config/supabase.js';
 import {
   handleDatabaseError, sanitizeText, sanitizeNumber, sanitizeDate, sanitizeTags,
-  sanitizePriceTiers, sanitizeCountryPricing, sanitizeCities, sanitizeCityHotels, parseImageUrls, filterKeptImageUrls,
+  sanitizePriceTiers, sanitizeCountryPricing, sanitizeCities, sanitizeCityHotels, parseImageUrls,
   sanitizePublicText, sanitizePublicTags,
 } from './createpackages.controller.js';
 import { normaliseName, ramadanPackageName } from '../../utils/packageNaming.js';
 import { ramadanInfo } from '../../utils/ramadan.js';
+import { keepableImageUrls } from '../../middleware/uploads/Uploadtocloudflare.js';
 import {
   ACTIVATION_LEAD_DAYS, MAX_BATCH_HORIZON_DAYS, MAX_BATCH_SIZE,
   addDays, todayUtc, activationDateFor, isInActivationWindow,
@@ -165,8 +166,7 @@ export const createPackageBatch = async (req, res) => {
   const baseTiers = sanitizePriceTiers(t.price_tiers, price);
   const country_pricing = sanitizeCountryPricing(t.country_pricing);
   const uploaded = Array.isArray(req.imageUrls) ? req.imageUrls : [];
-  const kept = await filterKeptImageUrls(parseImageUrls(JSON.stringify(t.image_urls ?? [])), req.user?.id ?? req.userId);
-  const image_urls = [...kept, ...uploaded].slice(0, 10);
+  const image_urls = [...keepableImageUrls(parseImageUrls(JSON.stringify(t.image_urls ?? [])), req.user.id), ...uploaded].slice(0, 10);
   const description = sanitizePublicText(t.description, 1200) || null;
   const highlights = sanitizePublicTags(t.highlights);
   const inclusions = sanitizePublicTags(t.inclusions);

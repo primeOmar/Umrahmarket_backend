@@ -1,7 +1,8 @@
-import supabase from '../../config/supabase.js';
+import { supabaseAdmin as supabase } from '../../config/supabase.js';
 import { handleDatabaseError } from './createpackages.controller.js';
 import { activationDateFor } from '../../utils/packageActivation.js';
 import { notExpiredFilter, isPackageExpired, withExpiry } from '../../utils/packageExpiry.js';
+import { publicPackage } from '../../services/contactRedaction.service.js';
 
 // Shown to the agent on their own packages (reason + whether they've seen it).
 const SUSPENSION_COLS = ', suspension_reason, suspended_at, suspension_seen_at, suspension_changes_at';
@@ -42,7 +43,7 @@ export const getAllActivePackages = async (req, res) => {
 
     return res.status(200).json({
       success:  true,
-      packages: data ?? [],
+      packages: (data ?? []).map(publicPackage),
       total:    data?.length ?? 0,
     });
 
@@ -116,7 +117,7 @@ export const getPackageById = async (req, res) => {
       }
     }
 
-    return res.status(200).json({ success: true, package: withExpiry(data) });
+    return res.status(200).json({ success: true, package: publicPackage(withExpiry(data)) });
 
   } catch (error) {
     return handleDatabaseError(res, error);

@@ -12,10 +12,11 @@
  *   - uploadPassportBuffer — async helper: store a validated buffer in R2 (private)
  */
 import multer from 'multer';
-import { S3Client, PutObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
+import { S3Client, PutObjectCommand, GetObjectCommand, ListObjectsV2Command, DeleteObjectsCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { fileTypeFromBuffer } from 'file-type';
 import crypto from 'crypto';
+import { PRIVATE_BUCKET } from '../../config/privateBucket.js';
 import logger, { logFileUpload, logSuspiciousActivity } from '../../config/logger.js';
 
 const R2 = new S3Client({
@@ -107,7 +108,7 @@ export async function uploadPassportBuffer({ buffer, mime, ext, userId, packageI
   const key = `passports/${userId ?? 'anon'}/${packageId ?? 'na'}/${Date.now()}-${uid}.${safeExt}`;
 
   await R2.send(new PutObjectCommand({
-    Bucket: BUCKET,
+    Bucket: PRIVATE_BUCKET,
     Key: key,
     Body: buffer,
     ContentType: mime,
@@ -146,12 +147,40 @@ export async function uploadFacePhotoBuffer({ buffer, mime, ext, userId, package
 }
 
 /**
- * Short-lived link to a PRIVATE passport scan (pilgrim, superadmin, or the
- * agent once the passport is released). Returns null without a key/bucket.
+ * Delete every passport scan and face photo stored for one user (account
+ * deletion). Both key patterns start with the user's id, so a prefix listing
+ * finds them all. Returns how many files were removed.
  */
-export async function getPassportSignedUrl(key, expiresIn = 300) {
-  if (!key || !BUCKET) return null;
-  return getSignedUrl(R2, new GetObjectCommand({ Bucket: BUCKET, Key: key }), { expiresIn });
+export async function deletePassportFilesFor(userId) {
+  if (!userId || !/^[\w-]+$/.test(String(userId))) throw new Error('bad user id');
+  let removed = 0;
+  const places = [
+    [PRIVATE_BUCKET, `passports/${userId}/`],
+    [BUCKET, `passport-faces/${userId}/`],
+  ];
+  for (const [bucket, prefix] of places) {
+    let token;
+    do {
+      const page = await R2.send(new ListObjectsV2Command({ Bucket: bucket, Prefix: prefix, ContinuationToken: token }));
+      const keys = (page.Contents ?? []).map((o) => ({ Key: o.Key }));
+      if (keys.length) {
+        await R2.send(new DeleteObjectsCommand({ Bucket: bucket, Delete: { Objects: keys, Quiet: true } }));
+        removed += keys.length;
+      }
+      token = page.IsTruncated ? page.NextContinuationToken : undefined;
+    } while (token);
+  }
+  return removed;
 }
 
-export default { parsePassportImage, validatePassportFile, uploadPassportBuffer, uploadFacePhotoBuffer, getPassportSignedUrl };
+/**
+ * Short-lived link to a PRIVATE passport scan (pilgrim, superadmin, or the
+ * agent once the passport is released). Returns null without a key/bucket.
+ * Scans live in the private bucket (config/privateBucket.js).
+ */
+export async function getPassportSignedUrl(key, expiresIn = 300) {
+  if (!key || !PRIVATE_BUCKET) return null;
+  return getSignedUrl(R2, new GetObjectCommand({ Bucket: PRIVATE_BUCKET, Key: key }), { expiresIn });
+}
+
+export default { parsePassportImage, validatePassportFile, uploadPassportBuffer, uploadFacePhotoBuffer, deletePassportFilesFor, getPassportSignedUrl };

@@ -199,12 +199,9 @@ const broadcast = async (channelName, event, payload) => {
   await broadcastOnce(channelName, event, payload);
 };
 
-const broadcastConversationUpdate = (conversationRow) => {
-  const lastMessageId = Array.isArray(conversationRow.messages) && conversationRow.messages.length
-    ? conversationRow.messages[conversationRow.messages.length - 1].id
-    : undefined;
-  return broadcast(ADMIN_LIST_CHANNEL, 'conversation_updated', { ...toListShape(conversationRow), lastMessageId });
-};
+// This channel is joinable by anyone holding the public anon key, so it carries
+// no data. The dashboard refetches through the authenticated API.
+const broadcastListChanged = () => broadcast(ADMIN_LIST_CHANNEL, 'list_changed', {});
 
 const broadcastMessagesUpdated = (conversationId, messages, status) =>
   broadcast(`chat:conversation:${conversationId}`, 'messages_updated', { messages, status });
@@ -271,7 +268,7 @@ export const startConversation = async (req, res) => {
 
     if (error) throw error;
 
-    await broadcast(ADMIN_LIST_CHANNEL, 'conversation_created', toListShape(data));
+    await broadcastListChanged();
 
     return res.status(201).json({
       success: true,
@@ -338,7 +335,7 @@ export const sendVisitorMessage = async (req, res) => {
     conversation.unread_count = await syncUnreadCount(conversationId, conversation.messages);
 
     await broadcastMessagesUpdated(conversationId, conversation.messages, conversation.status);
-    await broadcastConversationUpdate(conversation);
+    await broadcastListChanged();
 
     notifyAgents(conversation, text);
 
@@ -429,7 +426,7 @@ export const sendAgentReply = async (req, res) => {
     const conversation = await markRead(conversationId); // full row, messages read-flagged, unread_count 0
 
     await broadcastMessagesUpdated(conversationId, conversation.messages, conversation.status);
-    await broadcastConversationUpdate(conversation);
+    await broadcastListChanged();
 
     return res.status(201).json({ success: true, message, messages: conversation.messages });
 
@@ -462,7 +459,7 @@ export const markConversationRead = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Conversation not found.' });
     }
 
-    await broadcastConversationUpdate(data);
+    await broadcastListChanged();
 
     return res.status(200).json({ success: true, data: toListShape(data) });
 
@@ -514,7 +511,7 @@ export const closeConversation = async (req, res) => {
     }
 
     await broadcastMessagesUpdated(id, data.messages, 'closed');
-    await broadcastConversationUpdate(data);
+    await broadcastListChanged();
 
     return res.status(200).json({
       success: true,

@@ -1,4 +1,5 @@
 import { supabaseAdmin } from '../../config/supabase.js';
+import { publicPackage } from '../../services/contactRedaction.service.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Toggle favourite  POST /api/favourites/toggle
@@ -77,7 +78,7 @@ export const getFavourites = async (req, res) => {
     // Filter out any rows where the package was deleted
     const favourites = (data ?? [])
       .filter(row => row.package && row.package.status === 'Active')
-      .map(row => row.package);
+      .map(row => publicPackage(row.package));
 
     const packageIds = favourites.map(p => p.id);
 
