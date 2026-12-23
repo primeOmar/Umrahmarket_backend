@@ -272,7 +272,7 @@ export async function renderPlanReceiptPdf({ tx, plan, pkg, profile, paidBeforeK
     const fy = H - 96;
     doc.rect(0, fy, W, 2).fill(rule);
     doc.fillColor(MUTED).fontSize(7.8).font('Helvetica')
-      .text('Al Mukarram Shopping Mall, Captain Mungai Street, Eastleigh, Nairobi  ·  +254 700 111 106  ·  info@umrahmarket.net', M, fy + 18, { width: CW, align: 'center' })
+      .text('Travel House, Floor 5, Office 17, Muindi Mbingu Street, Nairobi  ·  +254 700 111 106  ·  info@umrahmarket.net', M, fy + 18, { width: CW, align: 'center' })
       .text(`Reference: ${tx.paystack_reference || tx.receipt_no}. Your money is held by Umrah Market until your package is fully paid.${tx.channel === 'mpesa' ? ` ${MPESA_COST_NOTE}` : ''} System-generated receipt; no signature required.`, M, fy + 34, { width: CW, align: 'center' });
     doc.end();
   });

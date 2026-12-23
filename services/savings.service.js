@@ -431,7 +431,7 @@ export async function renderDepositReceiptPdf({ tx, profile, goalKes, quote }) {
     const fy = H - 96;
     doc.rect(0, fy, W, 2).fill(rule);
     doc.fillColor(BRAND.muted).fontSize(7.8).font('Helvetica')
-      .text('Al Mukarram Shopping Mall, Captain Mungai Street, Eastleigh, Nairobi  ·  +254 700 111 106  ·  info@umrahmarket.net', M, fy + 18, { width: CW, align: 'center' })
+      .text('Travel House, Floor 5, Office 17, Muindi Mbingu Street, Nairobi  ·  +254 700 111 106  ·  info@umrahmarket.net', M, fy + 18, { width: CW, align: 'center' })
       .text('Your savings are held by Umrah Market for your Umrah. This is a system-generated receipt and does not require a signature.', M, fy + 34, { width: CW, align: 'center' });
 
     doc.end();

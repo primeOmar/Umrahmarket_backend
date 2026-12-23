@@ -326,7 +326,7 @@ async function renderBookingReceiptPdf({ payment, booking, clientProfile, agentP
     const footerColW = CW / 3;
     const fy = footerY + 16;
     const footerCols = [
-      { label: 'ADDRESS', value: 'Al Mukarram Shopping Mall, Captain Mungai Street, Eastleigh, Nairobi' },
+      { label: 'ADDRESS', value: 'Travel House, Floor 5, Office 17, Muindi Mbingu Street, Nairobi' },
       { label: 'PHONE', value: '+254 700 111 106' },
       { label: 'EMAIL', value: 'info@umrahmarket.net' },
     ];
