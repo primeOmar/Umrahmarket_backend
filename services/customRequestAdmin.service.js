@@ -26,6 +26,9 @@ export const ROUTE_LABEL = { makkah: 'Makkah only', makkah_madinah: 'Makkah & Ma
 export const GROUP_LABEL = { family: 'Family', friends: 'Friends', couple: 'Couple', solo: 'Solo', group: 'Larger group', other: 'Other' };
 export const REQUEST_FILTERS = ['open', 'accepted', 'closed', 'all'];
 
+// Agents who replied first, then those who looked, then those who have not opened it.
+const RECIPIENT_ORDER = { responded: 0, declined: 1, viewed: 2, new: 3 };
+
 export const refCode = (id) => String(id || '').slice(0, 6).toUpperCase();
 const personName = (p) => [p?.first_name, p?.last_name].filter(Boolean).join(' ') || null;
 const agentLabel = (p) => p?.company_name || personName(p) || 'Agent';
@@ -84,7 +87,10 @@ function buildEmail({ ref, client, audience, agentCount, agentNames, details, cr
   ];
   const sentTo = audience === 'all'
     ? `All approved agents (${agentCount})`
-    : `${agentCount} selected agent${agentCount === 1 ? '' : 's'}${agentNames.length ? `: ${agentNames.join(', ')}` : ''}`;
+    : `${agentCount} selected agent${agentCount === 1 ? '' : 's'}`;
+  const shownNames = agentNames.slice(0, EMAIL_AGENT_NAMES);
+  const moreNames = agentNames.length - shownNames.length;
+  const namesLine = shownNames.length ? `${shownNames.join(', ')}${moreNames > 0 ? ` and ${moreNames} more` : ''}` : '';
   const url = `${SITE()}/superadmin/dashboard?tab=customrequests`;
   const table = (pairs) => `<table role="presentation" cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;margin:0 0 16px">${pairs.map(([k, v]) => `
       <tr><td style="padding:6px 10px 6px 0;font-size:13px;color:#6b7280;vertical-align:top;width:130px">${esc(k)}</td>
@@ -98,7 +104,8 @@ function buildEmail({ ref, client, audience, agentCount, agentNames, details, cr
     <h3 style="margin:0 0 6px;font-size:15px;color:#111827">What they want</h3>
     ${rows.length ? table(rows) : '<p style="margin:0 0 16px;font-size:14px;color:#374151">The client left the details open for agents to suggest.</p>'}
     <h3 style="margin:0 0 6px;font-size:15px;color:#111827">Sent to</h3>
-    <p style="margin:0 0 16px;font-size:14px;color:#374151">${esc(sentTo)}</p>
+    <p style="margin:0 0 6px;font-size:14px;color:#374151;font-weight:600">${esc(sentTo)}</p>
+    ${namesLine ? `<p style="margin:0 0 16px;font-size:13px;line-height:1.6;color:#374151">${esc(namesLine)}</p>` : ''}
     <p style="margin:0 0 16px;font-size:13px;color:#6b7280">Agents see the request without the client's name or contact details.</p>
     <p style="margin:18px 0 0"><a href="${esc(url)}" style="display:inline-block;background:#059669;color:#fff;text-decoration:none;font-weight:600;padding:11px 20px;border-radius:10px">Open custom requests</a></p>`;
 
@@ -106,7 +113,7 @@ function buildEmail({ ref, client, audience, agentCount, agentNames, details, cr
     `New custom package request #${ref}`,
     '', 'Client', ...contact.map(([k, v]) => `${k}: ${v}`),
     '', 'What they want', ...(rows.length ? rows.map(([k, v]) => `${k}: ${v}`) : ['Left open for agents to suggest.']),
-    '', `Sent to: ${sentTo}`,
+    '', `Sent to: ${sentTo}`, ...(namesLine ? [namesLine] : []),
     '', `Open custom requests: ${url}`,
   ].join('\n');
 
@@ -116,6 +123,31 @@ function buildEmail({ ref, client, audience, agentCount, agentNames, details, cr
     bodyHtml,
     text,
   };
+}
+
+const EMAIL_AGENT_NAMES = 40;
+
+// PostgREST returns at most 1000 rows per call; an 'all agents' request can
+// have hundreds of recipients, so read them page by page.
+async function recipientsFor(requestIds, cols) {
+  const out = [];
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await supabaseAdmin.from('custom_request_recipients')
+      .select(cols).in('request_id', requestIds).order('id', { ascending: true }).range(from, from + 999);
+    if (error) throw new CustomRequestAdminError('Could not load request recipients');
+    out.push(...(data || []));
+    if (!data || data.length < 1000) return out;
+  }
+}
+
+// .in() with hundreds of ids makes a very long URL; ask in chunks.
+async function profilesByIds(ids, cols) {
+  const out = [];
+  for (let i = 0; i < ids.length; i += 150) {
+    const { data } = await supabaseAdmin.from('profiles').select(cols).in('id', ids.slice(i, i + 150));
+    out.push(...(data || []));
+  }
+  return out;
 }
 
 // Signed-in client → profile. Older guest requests → the email/WhatsApp they gave.
@@ -136,14 +168,11 @@ export async function notifySuperadminsNewCustomRequest(requestId) {
       reqRow.client_id
         ? supabaseAdmin.from('profiles').select('id, first_name, last_name, email, phone').eq('id', reqRow.client_id).maybeSingle()
         : { data: null },
-      supabaseAdmin.from('custom_request_recipients').select('agent_id').eq('request_id', reqRow.id),
+      { data: await recipientsFor([reqRow.id], 'agent_id') },
     ]);
     const agentIds = [...new Set((rcps || []).map((r) => r.agent_id).filter(Boolean))];
-    let agentNames = [];
-    if (reqRow.audience !== 'all' && agentIds.length && agentIds.length <= 10) {
-      const { data: agents } = await supabaseAdmin.from('profiles').select('id, company_name, first_name, last_name').in('id', agentIds);
-      agentNames = (agents || []).map(agentLabel);
-    }
+    const agentNames = (await profilesByIds(agentIds, 'id, company_name, first_name, last_name'))
+      .map(agentLabel).sort((a, b) => a.localeCompare(b));
 
     const ref = refCode(reqRow.id);
     const who = clientContact(client, reqRow);
@@ -193,17 +222,13 @@ export async function listCustomRequestsForAdmin({ status = 'open', limit = 100 
   const rows = reqs || [];
   if (!rows.length) return { counts, data: [] };
 
-  const { data: rcps, error: rErr } = await supabaseAdmin.from('custom_request_recipients')
-    .select('id, request_id, agent_id, status, message, price, package_id, offer, client_decision, responded_at')
-    .in('request_id', rows.map((r) => r.id));
-  if (rErr) throw new CustomRequestAdminError('Could not load request replies');
+  const rcps = await recipientsFor(rows.map((r) => r.id),
+    'id, request_id, agent_id, status, message, price, package_id, offer, client_decision, responded_at, viewed_at, created_at');
 
-  const responders = [...new Set((rcps || []).filter((r) => r.status === 'responded' || r.status === 'declined').map((r) => r.agent_id))];
+  const agentIds = [...new Set(rcps.map((r) => r.agent_id).filter(Boolean))];
   const clientIds = [...new Set(rows.map((r) => r.client_id).filter(Boolean))];
-  const peopleIds = [...new Set([...clientIds, ...responders])];
-  const { data: people } = peopleIds.length
-    ? await supabaseAdmin.from('profiles').select('id, first_name, last_name, email, phone, company_name, agent_number').in('id', peopleIds)
-    : { data: [] };
+  const peopleIds = [...new Set([...clientIds, ...agentIds])];
+  const people = await profilesByIds(peopleIds, 'id, first_name, last_name, email, phone, company_name, agent_number');
   const P = new Map((people || []).map((p) => [p.id, p]));
 
   return {
@@ -227,6 +252,20 @@ export async function listCustomRequestsForAdmin({ status = 'open', limit = 100 
           responded: mine.filter((x) => x.status === 'responded').length,
           declined: mine.filter((x) => x.status === 'declined').length,
         },
+        // Every agent the request went to, with how far each got.
+        recipients: mine.map((x) => {
+          const a = P.get(x.agent_id) || {};
+          return {
+            id: x.id,
+            agentId: x.agent_id,
+            agentName: agentLabel(a),
+            agentNumber: a.agent_number ?? null,
+            status: x.status || 'new',
+            clientDecision: x.client_decision || null,
+            viewedAt: x.viewed_at || null,
+            respondedAt: x.responded_at || null,
+          };
+        }).sort((a, b) => (RECIPIENT_ORDER[a.status] ?? 9) - (RECIPIENT_ORDER[b.status] ?? 9) || a.agentName.localeCompare(b.agentName)),
         responses: mine.filter((x) => x.status === 'responded' || x.status === 'declined')
           .sort((a, b) => String(b.responded_at || '').localeCompare(String(a.responded_at || '')))
           .map((x) => {
