@@ -200,7 +200,7 @@ export const createRequest = async (req, res) => {
     }
 
     notifyAgentsOfRequest(agents);
-    void notifyNewCustomRequest(agents.map((a) => a.id), parsed.details);
+    void notifyNewCustomRequest(agents.map((a) => a.id), parsed.details, reqRow.id);
     // Every request is emailed to the superadmins with the client's details (never throws).
     void notifySuperadminsNewCustomRequest(reqRow.id);
     return res.status(201).json({ success: true, request_id: reqRow.id, notified_agents: agents.length });
@@ -607,7 +607,7 @@ export const createGuestRequest = async (req, res) => {
     }
 
     notifyAgentsOfRequest(agents);
-    void notifyNewCustomRequest(agents.map((a) => a.id), parsed.details);
+    void notifyNewCustomRequest(agents.map((a) => a.id), parsed.details, reqRow.id);
     // Every request is emailed to the superadmins with the client's details (never throws).
     void notifySuperadminsNewCustomRequest(reqRow.id);
     return res.status(201).json({

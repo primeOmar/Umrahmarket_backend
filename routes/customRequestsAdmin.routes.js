@@ -2,12 +2,16 @@
 // Base: /api/superadmin/custom-requests (authenticateSuperadmin, mounted in server.js)
 //   GET  /?status=open|accepted|closed|all     requests + client details + agent replies
 //   POST /:id/resend-alert                      email/WhatsApp the superadmins again
+//   POST /:id/agents/:recipientId/whatsapp      send the request to one agent on WhatsApp
 // New requests are emailed to superadmins automatically (inquiries.controller → createRequest).
 import express from 'express';
 import { supabaseAdmin } from '../config/supabase.js';
 import {
   CustomRequestAdminError, REQUEST_FILTERS, listCustomRequestsForAdmin, notifySuperadminsNewCustomRequest,
 } from '../services/customRequestAdmin.service.js';
+import { sendCustomRequestToAgent, CUSTOM_REQUEST_TEMPLATES } from '../services/whatsappAutoNotify.service.js';
+
+const RESEND_GAP_MS = 6 * 60 * 60 * 1000; // one manual WhatsApp per agent per request every 6 hours
 
 const router = express.Router();
 const ID_RE = /^[0-9A-Za-z-]{1,64}$/;
@@ -51,6 +55,37 @@ router.post('/:id/resend-alert', async (req, res) => {
     });
   }
   return res.json({ success: true, message: `Alert sent to ${r.sent} email address${r.sent === 1 ? '' : 'es'}.` });
+});
+
+router.post('/:id/agents/:recipientId/whatsapp', async (req, res) => {
+  const { id, recipientId } = req.params;
+  if (!ID_RE.test(String(id)) || !ID_RE.test(String(recipientId))) return res.status(400).json({ success: false, message: 'Invalid id' });
+  try {
+    const { data: rcp } = await supabaseAdmin.from('custom_request_recipients')
+      .select('id, agent_id, request_id').eq('id', recipientId).eq('request_id', id).maybeSingle();
+    if (!rcp) return res.status(404).json({ success: false, message: 'This agent did not receive this request.' });
+
+    const { data: recent } = await supabaseAdmin.from('whatsapp_messages')
+      .select('created_at').in('template_name', CUSTOM_REQUEST_TEMPLATES).eq('recipient_profile_id', rcp.agent_id)
+      .neq('status', 'failed').gte('created_at', new Date(Date.now() - RESEND_GAP_MS).toISOString())
+      .order('created_at', { ascending: false }).limit(1);
+    if (recent?.length) {
+      return res.status(429).json({ success: false, message: 'This agent already got a request WhatsApp in the last 6 hours. Use Chat on WhatsApp to message them directly.' });
+    }
+
+    const r = await sendCustomRequestToAgent(rcp.agent_id, id);
+    await audit(req, 'custom_request_whatsapp_agent', `${id}:${rcp.agent_id}`, r.ok ? 'success' : 'failed', r.error || r.reason || '');
+    if (r.ok) return res.json({ success: true, message: 'WhatsApp sent to the agent with a link to reply or attach a package.' });
+    const msg = {
+      template: 'The custom request WhatsApp template is not live yet (WHATSAPP_TEMPLATE_AGENT_CUSTOM_REQUEST). Use Chat on WhatsApp instead.',
+      no_phone: 'This agent has no phone number on their profile.',
+      opted_out: 'This agent turned off WhatsApp messages. Email or call them instead.',
+      not_found: 'Request not found.',
+    }[r.reason] || 'WhatsApp could not be sent. Check the WhatsApp settings and the server logs.';
+    return res.status(r.reason === 'not_found' ? 404 : r.reason === 'failed' ? 502 : 409).json({ success: false, code: r.reason, message: msg });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'WhatsApp could not be sent.' });
+  }
 });
 
 export default router;

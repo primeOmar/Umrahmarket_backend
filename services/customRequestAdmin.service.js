@@ -18,6 +18,7 @@ import { supabaseAdmin } from '../config/supabase.js';
 import logger from '../config/logger.js';
 import { sendBrandedEmail, escapeEmailHtml as esc } from './email.service.js';
 import { notifyAdmins } from './whatsappNotify.js';
+import { CUSTOM_REQUEST_TEMPLATES } from './whatsappAutoNotify.service.js';
 
 const SITE = () => (process.env.FRONTEND_URL || process.env.APP_URL || 'https://www.umrahmarket.net').replace(/\/+$/, '');
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -150,6 +151,29 @@ async function profilesByIds(ids, cols) {
   return out;
 }
 
+/**
+ * WhatsApp request messages sent to these agents since `since`, newest first.
+ * whatsapp_messages has no request column, so each message is matched to the
+ * agent's latest request created before it was sent (see attachWhatsApp).
+ */
+async function requestMessagesFor(agentIds, since) {
+  const out = [];
+  for (let i = 0; i < agentIds.length; i += 150) {
+    for (let from = 0; ; from += 1000) {
+      const { data, error } = await supabaseAdmin.from('whatsapp_messages')
+        .select('recipient_profile_id, status, created_at, error_message')
+        .in('template_name', CUSTOM_REQUEST_TEMPLATES)
+        .in('recipient_profile_id', agentIds.slice(i, i + 150))
+        .gte('created_at', since)
+        .order('created_at', { ascending: false }).range(from, from + 999);
+      if (error) { logger.warn('[custom-request-admin] whatsapp log lookup failed', { error: error.message }); return out; }
+      out.push(...(data || []));
+      if (!data || data.length < 1000) break;
+    }
+  }
+  return out;
+}
+
 // Signed-in client → profile. Older guest requests → the email/WhatsApp they gave.
 function clientContact(profile, reqRow) {
   if (profile) return { name: personName(profile), email: profile.email || null, phone: profile.phone || null, guest: false };
@@ -228,7 +252,29 @@ export async function listCustomRequestsForAdmin({ status = 'open', limit = 100 
   const agentIds = [...new Set(rcps.map((r) => r.agent_id).filter(Boolean))];
   const clientIds = [...new Set(rows.map((r) => r.client_id).filter(Boolean))];
   const peopleIds = [...new Set([...clientIds, ...agentIds])];
-  const people = await profilesByIds(peopleIds, 'id, first_name, last_name, email, phone, company_name, agent_number');
+  const people = await profilesByIds(peopleIds, 'id, first_name, last_name, email, phone, company_name, agent_number, whatsapp_opt_in');
+
+  // Which request each WhatsApp belongs to: the agent's newest request sent before it.
+  const oldest = rows.reduce((m, r) => (r.created_at < m ? r.created_at : m), rows[0].created_at);
+  const msgs = await requestMessagesFor(agentIds, new Date(Date.parse(oldest) - 60_000).toISOString());
+  const reqCreated = new Map(rows.map((r) => [r.id, Date.parse(r.created_at) || 0]));
+  const byAgent = new Map();
+  for (const x of rcps) {
+    if (!byAgent.has(x.agent_id)) byAgent.set(x.agent_id, []);
+    byAgent.get(x.agent_id).push(x.request_id);
+  }
+  const waByRecipient = new Map(); // `${requestId}:${agentId}` → { sentAt, status, count }
+  for (const m of msgs) {
+    const t = Date.parse(m.created_at) || 0;
+    const owner = (byAgent.get(m.recipient_profile_id) || [])
+      .filter((rid) => reqCreated.get(rid) - 60_000 <= t)
+      .sort((a, b) => reqCreated.get(b) - reqCreated.get(a))[0];
+    if (!owner) continue;
+    const k = `${owner}:${m.recipient_profile_id}`;
+    const cur = waByRecipient.get(k);
+    if (!cur) waByRecipient.set(k, { sentAt: m.created_at, status: m.status, error: m.error_message || null, count: 1 });
+    else cur.count += 1;
+  }
   const P = new Map((people || []).map((p) => [p.id, p]));
 
   return {
@@ -260,6 +306,10 @@ export async function listCustomRequestsForAdmin({ status = 'open', limit = 100 
             agentId: x.agent_id,
             agentName: agentLabel(a),
             agentNumber: a.agent_number ?? null,
+            agentPhone: a.phone || null,
+            agentEmail: a.email || null,
+            whatsappOptedOut: a.whatsapp_opt_in === false,
+            whatsapp: waByRecipient.get(`${r.id}:${x.agent_id}`) || null,
             status: x.status || 'new',
             clientDecision: x.client_decision || null,
             viewedAt: x.viewed_at || null,

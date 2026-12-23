@@ -181,6 +181,7 @@ Every card has an image, a short text, one button that opens umrahmarket.net, an
 | agent_package_restored | UTILITY | WHATSAPP_TEMPLATE_AGENT_PACKAGE_RESTORED | name, package | A suspension is lifted |
 | agent_bank_details_request | UTILITY | WHATSAPP_TEMPLATE_AGENT_BANK_DETAILS_REQUEST | name | Daily 10:30: verified agency with no bank account (or a rejected one); every 3 days, at most 3. Also usable from Broadcast |
 | agent_payout_sent | UTILITY | WHATSAPP_TEMPLATE_AGENT_PAYOUT_SENT | name, amount, package, client | Superadmin → Accounting → Disburse |
+| agent_custom_request | UTILITY | WHATSAPP_TEMPLATE_AGENT_CUSTOM_REQUEST | name, reference, summary, request_path | A pilgrim sends a custom package request: every recipient agent gets the reference, what the pilgrim wants and a "Reply or attach package" button that logs them in and opens that request. Used instead of agent_new_request once live; superadmins can also send it to one agent from Custom Requests. |
 | agent_new_request | UTILITY | WHATSAPP_TEMPLATE_AGENT_NEW_REQUEST | name, summary | A pilgrim (or guest) sends a custom package request: every recipient agent |
 | agent_offer_accepted | UTILITY | WHATSAPP_TEMPLATE_AGENT_OFFER_ACCEPTED | name, reference | The pilgrim accepts the agent's custom offer |
 | agent_deposit_plan ★ | UTILITY | WHATSAPP_TEMPLATE_AGENT_DEPOSIT_PLAN | name, summary, link | A pay-in-bits plan changes |

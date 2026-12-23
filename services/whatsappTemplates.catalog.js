@@ -588,6 +588,20 @@ export const TEMPLATES = [
     }),
   },
   {
+    key: 'agent_custom_request', audience: 'agent', category: 'UTILITY',
+    envVar: 'WHATSAPP_TEMPLATE_AGENT_CUSTOM_REQUEST',
+    vars: ['name', 'reference', 'summary', 'request_path'],
+    samples: { name: 'Hassan', reference: 'A1B2C3', summary: '4 adults, March 2027, 14 nights, 5-star hotels, budget USD 2,000 per person', request_path: 'agent/dashboard?tab=custom&request=A1B2C3' },
+    description: 'A pilgrim sent a custom package request: reference, what they want, and a button that logs the agent in and opens that request to reply or attach a package. Replaces agent_new_request once live.',
+    usedBy: 'services/whatsappAutoNotify.service.js → notifyNewCustomRequest (automatic) and Superadmin → Custom Requests → Send WhatsApp',
+    types: ({ site }) => ({
+      'twilio/call-to-action': {
+        body: '📩 New custom Umrah request #{{2}}\n\nHello {{1}}, a pilgrim on UmrahMarket is asking for a custom package: {{3}}.\n\nLog in to reply, send your price or attach one of your packages. The pilgrim sees your offer straight away.',
+        actions: [{ type: 'URL', title: 'Reply or attach package', url: `${site}/{{4}}` }],
+      },
+    }),
+  },
+  {
     key: 'agent_offer_accepted', audience: 'agent', category: 'UTILITY',
     envVar: 'WHATSAPP_TEMPLATE_AGENT_OFFER_ACCEPTED',
     vars: ['name', 'reference'],

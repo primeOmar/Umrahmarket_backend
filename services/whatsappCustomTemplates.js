@@ -29,7 +29,7 @@ const EVENT_KEYS = [
   'booking_confirmed', 'passport_approved', 'passport_failed', 'passport_rejected',
   'agent_new_booking', 'agent_passport_ready', 'agent_payout_details_approved', 'agent_payout_details_rejected',
   'agent_package_suspended', 'agent_package_restored', 'agent_document_rejected', 'agent_verified',
-  'agent_payout_sent', 'agent_new_request', 'agent_offer_accepted',
+  'agent_payout_sent', 'agent_new_request', 'agent_custom_request', 'agent_offer_accepted',
   'admin_passport_review', 'admin_action_required',
 ];
 

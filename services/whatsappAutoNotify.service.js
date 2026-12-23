@@ -5,7 +5,8 @@
 // (a disbursement, a request, a decision) must never fail because of WhatsApp.
 //
 //   agent_payout_sent           Superadmin → Accounting → Disburse
-//   agent_new_request           a pilgrim sends a custom package request
+//   agent_custom_request        a pilgrim sends a custom package request (ref + link)
+//   agent_new_request           older version of the same message (fallback)
 //   agent_offer_accepted        the pilgrim accepts an agent's offer
 //   agent_bank_details_request  daily: verified agency with no bank account
 //   booking_passport_reminder   daily: paid booking still missing passports
@@ -84,20 +85,63 @@ export function requestSummary(d = {}) {
   return parts.join(', ') || 'see the details in your dashboard';
 }
 
+/** Agent dashboard link that opens this request (login first if needed). No leading slash: the template adds it. */
+export const customRequestPath = (requestId) => `agent/dashboard?tab=custom&request=${encodeURIComponent(String(requestId || '').slice(0, 6).toUpperCase())}`;
+
+// Newest template first: agent_custom_request carries the reference and a
+// link to that request; agent_new_request is the older, shorter message.
+export const CUSTOM_REQUEST_TEMPLATES = ['agent_custom_request', 'agent_new_request'];
+const liveRequestTemplate = (requestId) => (requestId && templateSid('agent_custom_request') ? 'agent_custom_request'
+  : templateSid('agent_new_request') ? 'agent_new_request' : null);
+
+function requestValues(agent, details, requestId) {
+  return {
+    name: firstName(agent),
+    reference: String(requestId || '').slice(0, 6).toUpperCase(),
+    summary: requestSummary(details),
+    request_path: customRequestPath(requestId),
+  };
+}
+
 /** A custom request went out to these agents. Sent one by one in the background. */
-export async function notifyNewCustomRequest(agentIds, details) {
+export async function notifyNewCustomRequest(agentIds, details, requestId = null) {
   try {
-    if (!agentIds?.length || !templateSid('agent_new_request')) return;
+    const key = liveRequestTemplate(requestId);
+    if (!agentIds?.length || !key) return { sent: 0 };
     const { data: agents } = await supabase.from('profiles').select('id, first_name, company_name').in('id', agentIds);
-    const summary = requestSummary(details);
     let sent = 0;
     for (const a of agents || []) {
-      const r = await notifyProfile('agent_new_request', a.id, { name: firstName(a), summary });
+      const r = await notifyProfile(key, a.id, requestValues(a, details, requestId));
       if (r?.ok) sent++;
     }
-    if (sent) logger.info(`[whatsappAutoNotify] custom request sent to ${sent} agent(s)`);
+    if (sent) logger.info(`[whatsappAutoNotify] custom request sent to ${sent} agent(s)`, { template: key });
+    return { sent };
   } catch (err) {
     logger.warn('[whatsappAutoNotify] new request notice failed', { error: err.message });
+    return { sent: 0 };
+  }
+}
+
+/**
+ * Superadmin → Custom Requests → Send WhatsApp: the same message to one agent.
+ * Returns { ok } or { ok:false, reason: 'template'|'no_phone'|'failed', error }.
+ */
+export async function sendCustomRequestToAgent(agentId, requestId) {
+  try {
+    const key = liveRequestTemplate(requestId);
+    if (!key) return { ok: false, reason: 'template' };
+    const [{ data: agent }, { data: reqRow }] = await Promise.all([
+      supabase.from('profiles').select('id, first_name, company_name, phone, whatsapp_opt_in').eq('id', agentId).maybeSingle(),
+      supabase.from('custom_package_requests').select('id, details').eq('id', requestId).maybeSingle(),
+    ]);
+    if (!reqRow) return { ok: false, reason: 'not_found' };
+    if (!agent?.phone) return { ok: false, reason: 'no_phone' };
+    if (agent.whatsapp_opt_in === false) return { ok: false, reason: 'opted_out' };
+    const r = await notifyProfile(key, agentId, requestValues(agent, reqRow.details || {}, requestId), { event: 'superadmin_custom_request' });
+    return r?.ok ? { ok: true, template: key } : { ok: false, reason: 'failed', error: r?.error };
+  } catch (err) {
+    logger.warn('[whatsappAutoNotify] single custom request send failed', { agentId, requestId, error: err.message });
+    return { ok: false, reason: 'failed', error: err.message };
   }
 }
 
