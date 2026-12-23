@@ -1,6 +1,7 @@
 import { resolveTemplateSid, refreshTemplateSids, storedTemplate, templateSidInfo } from '../services/whatsappTemplateSids.js';
 import {
   SetupError, setupSettings, setUpTemplate, setUpMissing, submitTemplate, checkTemplate, recreateTemplate, fetchApproval,
+  updateWording, updateChangedWording, wordingChanged,
 } from '../services/whatsappTemplateSetup.service.js';
 import express from 'express';
 import twilio from 'twilio';
@@ -133,10 +134,17 @@ router.get('/catalog', async (req, res) => {
       // Status of the copy being sent; a Render SID's status is only known after check=1.
       approval: stored && (source !== 'env' || sid === stored.content_sid)
         ? { status: stored.approval_status, reason: stored.rejection_reason || null } : null,
+      // New wording waiting for WhatsApp while the live version keeps sending.
+      next: stored?.next_content_sid ? {
+        sid: stored.next_content_sid, status: stored.next_status, reason: stored.next_reason || null, version: stored.next_version,
+      } : null,
+      // The catalog's wording differs from what is being sent (null = unknown until check=1).
+      wordingChanged: null,
       // Image templates can't be created until the media settings exist.
       canCreate: settings.twilioReady && (!usesMedia(t) || settings.mediaReady),
     };
   });
+  for (const r of rows) r.wordingChanged = await wordingChanged(r.key, { ask: false }).catch(() => null);
   if (req.query.check === '1' && settings.twilioReady) {
     await Promise.all(rows.map(async (r) => {
       const checkSid = r.dashboard?.sid || r.sid;
@@ -145,6 +153,8 @@ router.get('/catalog', async (req, res) => {
         if (r.dashboard) {
           const { row } = await checkTemplate(r.key);
           r.dashboard = { ...r.dashboard, status: row.approval_status, reason: row.rejection_reason || null, checkedAt: row.checked_at };
+          r.next = rowOut(row).next;
+          if (r.next === null && r.dashboard.sid !== row.content_sid) Object.assign(r.dashboard, { sid: row.content_sid, version: row.version || 1 });
           // Approved just now: it starts being used straight away.
           Object.assign(r, (({ sid, source }) => ({ sid, source, sidSet: !!sid }))(templateSidInfo(r.key)));
         }
@@ -152,6 +162,7 @@ router.get('/catalog', async (req, res) => {
           ? await fetchApproval(r.envSid)
           : r.dashboard ? { status: r.dashboard.status, reason: r.dashboard.reason } : await fetchApproval(checkSid);
       } catch (err) { r.approval = { status: 'error', reason: err.message }; }
+      if (r.sidSet) r.wordingChanged = await wordingChanged(r.key).catch(() => null);
     }));
   }
   const counts = {
@@ -159,6 +170,8 @@ router.get('/catalog', async (req, res) => {
     configured: rows.filter((r) => r.sidSet).length,
     inReview: rows.filter((r) => !r.sidSet && ['pending', 'received'].includes(String(r.dashboard?.status || '').toLowerCase())).length,
     missing: rows.filter((r) => !r.sidSet && !r.dashboard).length,
+    wordingChanged: rows.filter((r) => r.wordingChanged && !(r.next && ['pending', 'received'].includes(String(r.next.status || '').toLowerCase()))).length,
+    newWordingInReview: rows.filter((r) => r.next && ['pending', 'received'].includes(String(r.next.status || '').toLowerCase())).length,
   };
   res.json({
     success: true, counts, templates: rows,
@@ -172,7 +185,10 @@ const setupFail = (res, err, what) => {
   res.status(status).json({ success: false, message: status === 500 ? `Could not ${what}` : err.message });
 };
 const byWho = (req) => req.superadmin?.id || req.superadmin?.email || null;
-const rowOut = (row) => ({ sid: row.content_sid, status: row.approval_status, reason: row.rejection_reason || null, version: row.version || 1 });
+const rowOut = (row) => ({
+  sid: row.content_sid, status: row.approval_status, reason: row.rejection_reason || null, version: row.version || 1,
+  next: row.next_content_sid ? { sid: row.next_content_sid, status: row.next_status, reason: row.next_reason || null, version: row.next_version } : null,
+});
 
 // POST /whatsapp/catalog/setup-missing { audience?, submit? = true }
 // Creates in Twilio and submits every template with no SID yet.
@@ -184,6 +200,26 @@ router.post('/catalog/setup-missing', async (req, res) => {
     const count = (k) => results.filter((r) => r.result === k).length;
     res.json({ success: true, results, created: count('created'), linked: count('linked'), failed: count('failed'), skipped: count('skipped') });
   } catch (err) { setupFail(res, err, 'set up templates'); }
+});
+
+// POST /whatsapp/catalog/update-wording-all { audience? } — every live template whose
+// wording changed in the catalog: submit the new wording; the old keeps sending until approved.
+router.post('/catalog/update-wording-all', async (req, res) => {
+  try {
+    const audience = req.body?.audience || null;
+    if (audience && !['client', 'agent', 'admin'].includes(audience)) return res.status(400).json({ success: false, message: 'Unknown audience' });
+    const results = await updateChangedWording({ audience, by: byWho(req) });
+    const count = (k) => results.filter((r) => r.result === k).length;
+    res.json({ success: true, results, submitted: count('submitted'), failed: count('failed'), skipped: count('skipped') });
+  } catch (err) { setupFail(res, err, 'update the wording'); }
+});
+
+// POST /whatsapp/catalog/:key/update-wording — submit the catalog's new wording for a live template.
+router.post('/catalog/:key/update-wording', async (req, res) => {
+  try {
+    const r = await updateWording(req.params.key, { by: byWho(req) });
+    res.json({ success: true, template: rowOut(r.row) });
+  } catch (err) { setupFail(res, err, 'update the wording'); }
 });
 
 // POST /whatsapp/catalog/:key/create { submit? = true } — create in Twilio (or link the

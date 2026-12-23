@@ -129,7 +129,7 @@ test('re-create replaces a rejected copy under a new name; an approved one is re
 
   twilio.approvals.set(r.row.content_sid, { status: 'approved' });
   await setup.checkTemplate('passport_rejected');
-  await assert.rejects(setup.recreateTemplate('passport_rejected'), /approved/);
+  await assert.rejects(setup.recreateTemplate('passport_rejected'), /Update wording/);
 });
 
 test('set up missing: skips templates set on Render and image ones without media settings', async () => {

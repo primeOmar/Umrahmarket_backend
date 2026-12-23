@@ -339,7 +339,7 @@ export const TEMPLATES = [
     usedBy: 'services/agentVerification.service.js',
     types: ({ site }) => ({
       'twilio/call-to-action': {
-        body: 'Welcome to UmrahMarket, {{1}}. To start listing packages, please upload your Certificate of Incorporation, Tourism Licence and KRA PIN in your agent dashboard.',
+        body: 'Assalamu alaikum {{1}}, welcome to UmrahMarket. To start listing packages, please upload your Certificate of Incorporation, Tourism Licence and KRA PIN in your agent dashboard.',
         actions: [{ type: 'URL', title: 'Upload documents', url: `${site}/agent/dashboard` }],
       },
     }),
@@ -353,7 +353,7 @@ export const TEMPLATES = [
     usedBy: 'services/agentVerification.service.js',
     types: ({ site }) => ({
       'twilio/call-to-action': {
-        body: 'Hello {{1}}, we have not received your verification documents yet. Upload them to activate your UmrahMarket agent account and start receiving bookings.',
+        body: 'Assalamu alaikum {{1}}, we have not received your verification documents yet. Upload them to activate your UmrahMarket agent account and start receiving bookings.',
         actions: [{ type: 'URL', title: 'Upload documents', url: `${site}/agent/dashboard` }],
       },
     }),
@@ -367,7 +367,7 @@ export const TEMPLATES = [
     usedBy: 'services/bookingReceipt.service.js (after the agent email)',
     types: ({ site }) => ({
       'twilio/call-to-action': {
-        body: 'Hello {{1}}, new booking: {{2}} booked {{3}} for {{4}} traveller(s). Amount paid: {{5}}. Passports appear in your dashboard once UmrahMarket has verified them.',
+        body: 'Assalamu alaikum {{1}}, new booking: {{2}} booked {{3}} for {{4}} traveller(s). Amount paid: {{5}}. Passports appear in your dashboard once UmrahMarket has verified them.',
         actions: [{ type: 'URL', title: 'Open dashboard', url: `${site}/agent/dashboard` }],
       },
     }),
@@ -381,7 +381,7 @@ export const TEMPLATES = [
     usedBy: 'services/passportReview.service.js → approvePassport',
     types: ({ site }) => ({
       'twilio/call-to-action': {
-        body: 'Hello {{1}}, the passport for {{2}} on {{3}} has passed UmrahMarket\'s checks. You can now view it next to the pilgrim in your dashboard.',
+        body: 'Assalamu alaikum {{1}}, the passport for {{2}} on {{3}} has passed UmrahMarket\'s checks. You can now view it next to the pilgrim in your dashboard.',
         actions: [{ type: 'URL', title: 'View passport', url: `${site}/agent/dashboard` }],
       },
     }),
@@ -395,7 +395,7 @@ export const TEMPLATES = [
     usedBy: 'routes/agentPayoutDetails.routes.js → approve',
     types: ({ site }) => ({
       'twilio/call-to-action': {
-        body: 'Hello {{1}}, your payout details ({{2}}) have been approved. Payments for your bookings will now be sent to them automatically.',
+        body: 'Assalamu alaikum {{1}}, your payout details ({{2}}) have been approved. Payments for your bookings will now be sent to them automatically.',
         actions: [{ type: 'URL', title: 'Open dashboard', url: `${site}/agent/dashboard` }],
       },
     }),
@@ -409,7 +409,7 @@ export const TEMPLATES = [
     usedBy: 'routes/agentPayoutDetails.routes.js → reject',
     types: ({ site }) => ({
       'twilio/call-to-action': {
-        body: 'Hello {{1}}, we could not approve your payout details ({{2}}). Reason: {{3}} Please update them in your dashboard so we can pay you.',
+        body: 'Assalamu alaikum {{1}}, we could not approve your payout details ({{2}}). Reason: {{3}} Please update them in your dashboard so we can pay you.',
         actions: [{ type: 'URL', title: 'Update details', url: `${site}/agent/dashboard` }],
       },
     }),
@@ -423,7 +423,7 @@ export const TEMPLATES = [
     usedBy: 'routes/superadmin_routes.js → suspend / request-changes',
     types: ({ site }) => ({
       'twilio/call-to-action': {
-        body: 'Hello {{1}}, your package {{2}} has been paused on UmrahMarket. Reason: {{3}} Please edit the package; we will review it and make it live again.',
+        body: 'Assalamu alaikum {{1}}, your package {{2}} has been paused on UmrahMarket. Reason: {{3}} Please edit the package; we will review it and make it live again.',
         actions: [{ type: 'URL', title: 'Edit package', url: `${site}/agent/dashboard` }],
       },
     }),
@@ -437,7 +437,7 @@ export const TEMPLATES = [
     usedBy: 'services/depositPlanNotify.service.js',
     types: () => ({
       'twilio/text': {
-        body: 'Hello {{1}}, payment plan update: {{2}} Details: {{3}} . UmrahMarket.',
+        body: 'Assalamu alaikum {{1}}, payment plan update: {{2}} Details: {{3}} . UmrahMarket.',
       },
     }),
   },
@@ -450,7 +450,7 @@ export const TEMPLATES = [
     usedBy: 'services/agentPackageReminder.service.js (Superadmin → WhatsApp)',
     types: ({ site }) => ({
       'twilio/call-to-action': {
-        body: 'Hello {{1}}, pilgrims are searching for Umrah packages on UmrahMarket every day. Add your packages now so they can find and book you. Reply STOP to stop these reminders.',
+        body: 'Assalamu alaikum {{1}}, pilgrims are searching for Umrah packages on UmrahMarket every day. Add your packages now so they can find and book you. Reply STOP to stop these reminders.',
         actions: [{ type: 'URL', title: 'Add a package', url: `${site}/agent/dashboard` }],
       },
     }),
@@ -464,7 +464,7 @@ export const TEMPLATES = [
     usedBy: 'Superadmin → WhatsApp → Broadcast',
     types: ({ site, media }) => ({
       'twilio/card': {
-        title: 'Hello {{2}}, new on UmrahMarket for agents: {{3}} Log in to try it today.',
+        title: 'Assalamu alaikum {{2}}, new on UmrahMarket for agents: {{3}} Log in to try it today.',
         subtitle: STOP_LINE,
         media: [`${media}/{{1}}`],
         actions: [{ type: 'URL', title: 'Open dashboard', url: `${site}/agent/dashboard` }],
@@ -482,7 +482,7 @@ export const TEMPLATES = [
     usedBy: 'routes/superadmin_routes.js → documents verify / verify-item (automatic)',
     types: ({ site }) => ({
       'twilio/call-to-action': {
-        body: 'Hello {{1}}, your {{2}} could not be approved. Reason: {{3}} Please upload a correct copy in your agent dashboard so we can verify your agency.',
+        body: 'Assalamu alaikum {{1}}, your {{2}} could not be approved. Reason: {{3}} Please upload a correct copy in your agent dashboard so we can verify your agency.',
         actions: [{ type: 'URL', title: 'Upload documents', url: `${site}/agent/dashboard?tab=documents` }],
       },
     }),
@@ -496,7 +496,7 @@ export const TEMPLATES = [
     usedBy: 'cron/verificationReminderJob.js (automatic, ENABLE_VERIFICATION_REMINDERS=true)',
     types: ({ site }) => ({
       'twilio/call-to-action': {
-        body: 'Hello {{1}}, we are still waiting for corrected copies of: {{2}}. Your packages cannot go live until your agency is verified, so please upload them in your agent dashboard.',
+        body: 'Assalamu alaikum {{1}}, we are still waiting for corrected copies of: {{2}}. Your packages cannot go live until your agency is verified, so please upload them in your agent dashboard.',
         actions: [{ type: 'URL', title: 'Upload documents', url: `${site}/agent/dashboard?tab=documents` }],
       },
     }),
@@ -510,7 +510,7 @@ export const TEMPLATES = [
     usedBy: 'routes/superadmin_routes.js → documents verify / verify-item (automatic)',
     types: ({ site }) => ({
       'twilio/call-to-action': {
-        body: 'Congratulations {{1}}, your agency is now verified on UmrahMarket. You can publish packages now: add them one by one, or upload many at once with batch upload.',
+        body: 'Assalamu alaikum {{1}}, congratulations: your agency is now verified on UmrahMarket. You can publish packages now: add them one by one, or upload many at once with batch upload.',
         actions: [{ type: 'URL', title: 'Add packages', url: `${site}/agent/dashboard?tab=packages&batch=1` }],
       },
     }),
@@ -525,7 +525,7 @@ export const TEMPLATES = [
     usedBy: 'Superadmin → WhatsApp → Broadcast / campaign (when the Umrah pause ends)',
     types: ({ site }) => ({
       'twilio/call-to-action': {
-        body: 'Hello {{1}}, Umrah visas reopen {{2}} and pilgrims start booking right away. Upload your new Umrah packages now; with batch upload you can add them all at once. Reply STOP to stop these updates',
+        body: 'Assalamu alaikum {{1}}, Umrah visas reopen {{2}} and pilgrims start booking right away. Upload your new Umrah packages now; with batch upload you can add them all at once. Reply STOP to stop these updates',
         actions: [{ type: 'URL', title: 'Batch upload', url: `${site}/agent/dashboard?tab=packages&batch=1` }],
       },
     }),
@@ -539,7 +539,7 @@ export const TEMPLATES = [
     usedBy: 'Superadmin → WhatsApp → Broadcast / campaign',
     types: ({ site }) => ({
       'twilio/call-to-action': {
-        body: 'Hello {{1}}, pilgrims are already searching for {{2}} packages on UmrahMarket. Add yours today; batch upload lets you add all of them at once from one form. Reply STOP to stop these updates',
+        body: 'Assalamu alaikum {{1}}, pilgrims are already searching for {{2}} packages on UmrahMarket. Add yours today; batch upload lets you add all of them at once from one form. Reply STOP to stop these updates',
         actions: [{ type: 'URL', title: 'Batch upload', url: `${site}/agent/dashboard?tab=packages&batch=1` }],
       },
     }),
@@ -554,7 +554,7 @@ export const TEMPLATES = [
     usedBy: 'cron/verificationReminderJob.js (daily: 1 day after verification, then every 3 days, at most 3) · also Broadcast',
     types: ({ site }) => ({
       'twilio/call-to-action': {
-        body: 'Hello {{1}}, please add your bank account details on UmrahMarket so we can pay you for your bookings. It takes two minutes: open your dashboard and the form appears.',
+        body: 'Assalamu alaikum {{1}}, please add your bank account details on UmrahMarket so we can pay you for your bookings. It takes two minutes: open your dashboard and the form appears.',
         actions: [{ type: 'URL', title: 'Add bank details', url: `${site}/agent/dashboard` }],
       },
     }),
@@ -568,7 +568,7 @@ export const TEMPLATES = [
     usedBy: 'Superadmin → Accounting → Disburse (automatic)',
     types: ({ site }) => ({
       'twilio/call-to-action': {
-        body: 'Hello {{1}}, UmrahMarket has sent your payout of {{2}} for {{3}} (client: {{4}}). It may take up to one working day to reach your account.',
+        body: 'Assalamu alaikum {{1}}, UmrahMarket has sent your payout of {{2}} for {{3}} (client: {{4}}). It may take up to one working day to reach your account.',
         actions: [{ type: 'URL', title: 'View accounting', url: `${site}/agent/dashboard?tab=accounting` }],
       },
     }),
@@ -582,7 +582,7 @@ export const TEMPLATES = [
     usedBy: 'controllers/inquiries.controller.js → createRequest / guest request (automatic)',
     types: ({ site }) => ({
       'twilio/call-to-action': {
-        body: 'Hello {{1}}, a pilgrim is asking for a custom Umrah package: {{2}}. Send your offer from your dashboard; the first good offers usually win.',
+        body: 'Assalamu alaikum {{1}}, a pilgrim is asking for a custom Umrah package: {{2}}. Send your offer from your dashboard; the first good offers usually win.',
         actions: [{ type: 'URL', title: 'View request', url: `${site}/agent/dashboard?tab=custom` }],
       },
     }),
@@ -596,7 +596,7 @@ export const TEMPLATES = [
     usedBy: 'services/whatsappAutoNotify.service.js → notifyNewCustomRequest (automatic) and Superadmin → Custom Requests → Send WhatsApp',
     types: ({ site }) => ({
       'twilio/call-to-action': {
-        body: '📩 New custom Umrah request #{{2}}\n\nHello {{1}}, a pilgrim on UmrahMarket is asking for a custom package: {{3}}.\n\nLog in to reply, send your price or attach one of your packages. The pilgrim sees your offer straight away.',
+        body: '📩 New custom Umrah request #{{2}}\n\nAssalamu alaikum {{1}}, a pilgrim on UmrahMarket is asking for a custom package: {{3}}.\n\nLog in to reply, send your price or attach one of your packages. The pilgrim sees your offer straight away.',
         actions: [{ type: 'URL', title: 'Reply or attach package', url: `${site}/{{4}}` }],
       },
     }),
@@ -610,7 +610,7 @@ export const TEMPLATES = [
     usedBy: 'controllers/inquiries.controller.js → decideOffer (automatic)',
     types: ({ site }) => ({
       'twilio/call-to-action': {
-        body: 'Good news {{1}}, the pilgrim accepted your offer for custom request {{2}}. Please contact them soon to confirm the details.',
+        body: 'Assalamu alaikum {{1}}, good news: the pilgrim accepted your offer for custom request {{2}}. Please contact them soon to confirm the details.',
         actions: [{ type: 'URL', title: 'Open request', url: `${site}/agent/dashboard?tab=custom` }],
       },
     }),
@@ -624,7 +624,7 @@ export const TEMPLATES = [
     usedBy: 'services/packageSuspension.service.js → liftSuspension (automatic)',
     types: ({ site }) => ({
       'twilio/call-to-action': {
-        body: 'Hello {{1}}, thank you for the changes. Your package {{2}} has been reviewed and is visible to pilgrims again.',
+        body: 'Assalamu alaikum {{1}}, thank you for the changes. Your package {{2}} has been reviewed and is visible to pilgrims again.',
         actions: [{ type: 'URL', title: 'View packages', url: `${site}/agent/dashboard?tab=packages` }],
       },
     }),
@@ -640,7 +640,7 @@ export const TEMPLATES = [
     usedBy: 'services/agentVerification.service.js (tasks)',
     types: ({ site }) => ({
       'twilio/call-to-action': {
-        body: 'Hello {{1}}, a new task has been assigned to you: {{2}}. Open the dashboard to see the details and deadline.',
+        body: 'Assalamu alaikum {{1}}, a new task has been assigned to you: {{2}}. Open the dashboard to see the details and deadline.',
         actions: [{ type: 'URL', title: 'Open tasks', url: `${site}/superadmin/dashboard` }],
       },
     }),

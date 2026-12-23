@@ -8,9 +8,10 @@
 // need WHATSAPP_MEDIA_BASE_URL (or CLOUDFLARE_R2_PUBLIC_URL) and
 // WHATSAPP_SAMPLE_IMAGE, a real JPG/PNG under that host that WhatsApp's
 // reviewers can open. Buttons link to WHATSAPP_SITE_URL (default www.umrahmarket.net).
+import crypto from 'node:crypto';
 import logger from '../config/logger.js';
 import { TEMPLATES, TEMPLATE_BY_KEY, contentCreateBody, lintTemplate, usesMedia } from './whatsappTemplates.catalog.js';
-import { getWhatsAppSetting, isApproved, refreshTemplateSids, saveTemplateRow, storedTemplate } from './whatsappTemplateSids.js';
+import { getWhatsAppSetting, isApproved, refreshTemplateSids, saveTemplateRow, storedTemplate, templateSidInfo } from './whatsappTemplateSids.js';
 
 const API = 'https://content.twilio.com/v1';
 
@@ -154,8 +155,9 @@ export async function setUpTemplate(key, { submit: doSubmit = true, by = null, e
       action = 'created';
     }
     const approval = await fetchApproval(contentSid).catch(() => ({ status: 'not submitted', reason: null }));
-    row = await saveTemplateRow(key, statusPatch(approval, {
+    row = await saveRow(key, statusPatch(approval, {
       content_sid: contentSid, approval_name: name, version, category: t.category, updated_by: by,
+      ...(action === 'created' ? await wordingColumn(catalogWording(t, settings)) : {}),
     }));
   }
 
@@ -183,7 +185,9 @@ export async function checkTemplate(key, { by = null } = {}) {
   const row = storedTemplate(key);
   if (!row) throw new SetupError('This template has not been created from the dashboard.');
   const approval = await fetchApproval(row.content_sid);
-  return { key, row: await saveTemplateRow(key, statusPatch(approval, by ? { updated_by: by } : {})) };
+  let saved = await saveTemplateRow(key, statusPatch(approval, by ? { updated_by: by } : {}));
+  if (saved.next_content_sid) saved = (await checkNextVersion(saved)) || saved;
+  return { key, row: saved };
 }
 
 /**
@@ -197,17 +201,18 @@ export async function recreateTemplate(key, { submit: doSubmit = true, by = null
   const settings = setupSettings();
   const old = storedTemplate(key);
   if (!old) return setUpTemplate(key, { submit: doSubmit, by });
-  if (isApproved(old)) throw new SetupError('This template is approved and in use. Add a new catalog entry instead of replacing it.');
+  if (isApproved(old)) throw new SetupError('This template is live. Use "Update wording": the new wording is reviewed while this one keeps sending.');
   if (usesMedia(t) && !settings.mediaReady) {
     throw new SetupError('Image templates need WHATSAPP_MEDIA_BASE_URL (or CLOUDFLARE_R2_PUBLIC_URL) and WHATSAPP_SAMPLE_IMAGE set on the server first.');
   }
   const version = (old.version || 1) + 1;
   const name = friendlyName(t, version);
   const created = await api('POST', '/Content', { ...buildCreateBody(t, settings), friendly_name: name });
-  let row = await saveTemplateRow(key, {
+  let row = await saveRow(key, {
     content_sid: created.sid, approval_name: name, version, category: t.category,
     approval_status: 'not submitted', rejection_reason: null, submitted_at: null, approved_at: null,
     checked_at: new Date().toISOString(), updated_by: by,
+    ...(await wordingColumn(catalogWording(t, settings))),
   });
   // The old copy is no longer used; failing to delete it is harmless.
   api('DELETE', `/Content/${old.content_sid}`).catch((err) => logger.warn('[whatsappTemplates] old content not deleted', { key, sid: old.content_sid, error: err.message }));
@@ -256,6 +261,10 @@ export async function syncPendingApprovals({ olderThanMs = 10 * 60 * 1000 } = {}
   const cutoff = Date.now() - olderThanMs;
   let changed = 0;
   for (const row of all.values()) {
+    if (row.next_content_sid && lower(row.next_status) !== 'rejected') {
+      const r = await checkNextVersion(row).catch((err) => { logger.warn('[whatsappTemplates] next version check failed', { key: row.template_key, error: err.message }); return null; });
+      if (r && r.content_sid === row.next_content_sid) changed++;
+    }
     const s = String(row.approval_status || '').toLowerCase();
     // In review, or created but showing "not submitted" (a submit may have
     // gone through after the status was saved).
@@ -273,6 +282,165 @@ export async function syncPendingApprovals({ olderThanMs = 10 * 60 * 1000 } = {}
     }
   }
   return changed;
+}
+
+// ── Changing the wording of a live template ─────────────────────────────────
+// WhatsApp approves exact wording. To change a live template, a new version
+// (key_vN) is created and submitted as the "next" version; the approved one
+// keeps sending until WhatsApp approves the new one, then the backend switches
+// over (syncPendingApprovals, every 5 minutes) and deletes the old copy.
+
+const lower = (v) => String(v || '').toLowerCase();
+const MIGRATION_HINT = 'Run sql/2026-12-23_whatsapp_template_updates.sql in Supabase first.';
+
+/** Short fingerprint of what a template says (text, footer, buttons, image slot). */
+export function wordingOf(types) {
+  const [type, d = {}] = Object.entries(types || {})[0] || [];
+  const parts = [type, d.body || d.title || '', d.subtitle || '', (d.media || []).join(' '),
+    (d.actions || []).map((a) => [a.type, a.title, a.url || a.phone || a.id || '']),
+  ];
+  return crypto.createHash('sha1').update(JSON.stringify(parts)).digest('hex').slice(0, 16);
+}
+export const catalogWording = (t, settings = setupSettings()) => wordingOf(buildCreateBody(t, settings).types);
+
+// live_wording exists only after the migration: leave it out until then.
+let wordingColumnOk = null;
+async function wordingColumn(value) {
+  if (wordingColumnOk === false) return {};
+  return { live_wording: value };
+}
+async function saveRow(key, patch) {
+  try {
+    return await saveTemplateRow(key, patch);
+  } catch (err) {
+    if (/live_wording|next_/.test(err.message || '')) {
+      wordingColumnOk = false;
+      const { live_wording, ...rest } = patch;
+      if (Object.keys(rest).some((k) => k.startsWith('next_'))) throw new SetupError(MIGRATION_HINT, 503);
+      return saveTemplateRow(key, rest);
+    }
+    throw err;
+  }
+}
+
+/** Fingerprint of the wording currently being sent for a template (null if not live). */
+export async function liveWording(key) {
+  const { sid } = templateSidInfo(key);
+  if (!sid) return null;
+  const row = storedTemplate(key);
+  if (row && row.content_sid === sid && row.live_wording) return row.live_wording;
+  const content = await api('GET', `/Content/${sid}`);
+  const w = wordingOf(content.types);
+  if (row && row.content_sid === sid && wordingColumnOk !== false) {
+    await saveRow(key, { live_wording: w }).catch(() => {});
+  }
+  return w;
+}
+
+/** true / false, or null when it can't be known without asking Twilio (check=false). */
+export async function wordingChanged(key, { ask = true } = {}) {
+  const t = TEMPLATE_BY_KEY.get(key);
+  if (!t) return null;
+  const { sid } = templateSidInfo(key);
+  if (!sid) return null;
+  const row = storedTemplate(key);
+  const known = row && row.content_sid === sid ? row.live_wording : null;
+  const live = known || (ask ? await liveWording(key) : null);
+  return live ? live !== catalogWording(t) : null;
+}
+
+/**
+ * Submit the catalog's current wording for a template that is live. The live
+ * version keeps sending until WhatsApp approves the new one.
+ */
+export async function updateWording(key, { by = null } = {}) {
+  const t = templateOrThrow(key);
+  const settings = setupSettings();
+  const { sid } = templateSidInfo(key);
+  if (!sid) throw new SetupError('This template is not live yet: use Create, Submit or Re-create instead.');
+  const row = storedTemplate(key);
+  if (row?.next_content_sid && IN_REVIEW.has(lower(row.next_status))) throw new SetupError('The new wording is already in WhatsApp review.');
+  const wanted = catalogWording(t, settings);
+  const live = await liveWording(key);
+  if (live === wanted) throw new SetupError('The live template already has this wording.');
+  if (usesMedia(t) && !settings.mediaReady) {
+    throw new SetupError('Image templates need WHATSAPP_MEDIA_BASE_URL (or CLOUDFLARE_R2_PUBLIC_URL) and WHATSAPP_SAMPLE_IMAGE set on the server first.');
+  }
+  const version = Math.max(row?.version || 1, row?.next_version || 0) + 1;
+  const name = friendlyName(t, version);
+  if (row?.next_content_sid) void deleteTwilioContent(row.next_content_sid);
+
+  const created = await api('POST', '/Content', { ...buildCreateBody(t, settings), friendly_name: name });
+  let status = 'not submitted';
+  let reason = null;
+  try {
+    const posted = await api('POST', `/Content/${created.sid}/ApprovalRequests/whatsapp`, { name, category: t.category });
+    const s = lower(posted?.status);
+    status = s && !SUBMITTABLE.has(s) ? s : 'received';
+    reason = posted?.rejection_reason || null;
+  } catch (err) {
+    reason = err.message;
+  }
+  const now = new Date().toISOString();
+  const patch = {
+    next_content_sid: created.sid, next_approval_name: name, next_version: version,
+    next_status: status, next_reason: reason, next_wording: wanted, next_submitted_at: now, updated_by: by,
+    // Live only through a Render env var so far: record it here too.
+    ...(!row ? { content_sid: sid, approval_name: t.key, version: 1, category: t.category, approval_status: 'approved', approved_at: now, checked_at: now, live_wording: live } : {}),
+  };
+  let saved;
+  try { saved = await saveRow(key, patch); }
+  catch (err) { await deleteTwilioContent(created.sid); throw err; }
+  logger.info('[whatsappTemplates] new wording submitted', { key, version, sid: created.sid, status, by });
+  return { key, row: saved };
+}
+
+/** Check the next version; switch over once WhatsApp approves it. Returns the saved row (or null). */
+export async function checkNextVersion(row) {
+  if (!row?.next_content_sid) return null;
+  const key = row.template_key;
+  const approval = await fetchApproval(row.next_content_sid);
+  const now = new Date().toISOString();
+  if (approval.status === 'approved') {
+    const old = row.content_sid;
+    const saved = await saveRow(key, {
+      content_sid: row.next_content_sid, approval_name: row.next_approval_name, version: row.next_version,
+      approval_status: 'approved', rejection_reason: null, approved_at: now, checked_at: now,
+      submitted_at: row.next_submitted_at, live_wording: row.next_wording,
+      next_content_sid: null, next_approval_name: null, next_version: null, next_status: null,
+      next_reason: null, next_wording: null, next_submitted_at: null,
+    });
+    // A Render env var may still point at the old copy: keep it then.
+    const envSid = String(process.env[TEMPLATE_BY_KEY.get(key)?.envVar] || '').trim();
+    if (old && old !== envSid) void deleteTwilioContent(old);
+    logger.info('[whatsappTemplates] switched to new wording', { key, version: row.next_version, sid: row.next_content_sid });
+    return saved;
+  }
+  // Just submitted: Twilio may still say "unsubmitted" for a moment.
+  const status = SUBMITTABLE.has(approval.status) && IN_REVIEW.has(lower(row.next_status)) ? row.next_status : approval.status;
+  return saveRow(key, { next_status: status, next_reason: approval.reason || null });
+}
+
+/** Update the wording of every live template whose catalog wording changed. */
+export async function updateChangedWording({ audience = null, by = null } = {}) {
+  if (!setupSettings().twilioReady) throw new SetupError('TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN are not set on the server.', 503);
+  await refreshTemplateSids();
+  const results = [];
+  for (const t of TEMPLATES) {
+    if (audience && t.audience !== audience) continue;
+    if (!templateSidInfo(t.key).sid) continue;
+    const row = storedTemplate(t.key);
+    if (row?.next_content_sid && IN_REVIEW.has(lower(row.next_status))) { results.push({ key: t.key, result: 'skipped', reason: 'new wording already in review' }); continue; }
+    try {
+      if (!(await wordingChanged(t.key))) continue;
+      const r = await updateWording(t.key, { by });
+      results.push({ key: t.key, result: 'submitted', status: r.row.next_status });
+    } catch (err) {
+      results.push({ key: t.key, result: 'failed', reason: err.message });
+      if (err.status === 503) break; // migration missing: same for all
+    }
+  }
+  return results;
 }
 
 let timer = null;

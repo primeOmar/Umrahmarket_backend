@@ -103,6 +103,20 @@ Superadmin → WhatsApp → **Template builder** makes new templates from a form
 Approved wording can't change: use **Duplicate** and save it under a new name.
 **Pause** stops an automatic template without deleting it.
 
+## 2e. Changing the wording of a live template
+
+WhatsApp approves exact wording, so a change needs a new approval. Run
+`sql/2026-12-23_whatsapp_template_updates.sql` once, change the text in the catalog
+(or builder), deploy, then in *Message templates* press **Check approval**: live
+templates whose wording changed show **Live · wording changed**. Press **Update
+wording** on one, or **Update wording (N)** for all of them. A new version (`key_vN`)
+is submitted while the approved one keeps sending; once WhatsApp approves it the
+backend switches over by itself (checked every 5 minutes) and deletes the old copy.
+If it is rejected, the old version simply stays live.
+
+A template live through a Render env var keeps using that value until you remove
+the env var from Render (after the new version shows as approved).
+
 ## 3. Inbound webhook (STOP / START and auto-reply)
 
 In Twilio, open the WhatsApp sender → **"A message comes in"** and set:

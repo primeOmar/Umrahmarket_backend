@@ -1013,7 +1013,7 @@ router.get('/agents', authenticateSuperadmin, async (req, res) => {
   try {
     const { data: agents, error } = await supabase
       .from('profiles')
-      .select('id, first_name, last_name, email, phone, approved, verification_status, created_at')
+      .select('id, first_name, last_name, company_name, agent_number, email, phone, approved, verification_status, created_at')
       .eq('role', 'agent')
       .order('created_at', { ascending: false });
 
@@ -1022,6 +1022,8 @@ router.get('/agents', authenticateSuperadmin, async (req, res) => {
     const normalized = (agents || []).map(a => ({
       id:        a.id,
       name:      `${a.first_name || ''} ${a.last_name || ''}`.trim(),
+      agencyName: a.company_name || null,
+      agentNumber: a.agent_number || null,
       email:     a.email,
       phone:     a.phone,
       status:    a.approved && a.verification_status === 'approved' ? 'active' : 'pending',
