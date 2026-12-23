@@ -23,6 +23,7 @@ import agentPayoutDetailsRoutes, { payoutDetailsAdminRouter } from './routes/age
 import { startSafaricomPayoutJob } from './jobs/safaricomPayout.job.js';
 import depositPlansRoutes, { depositPlansAdminRouter, depositPlanMpesaCallback } from './routes/depositPlans.routes.js';
 import faqsRoutes, { faqsAdminRouter } from './routes/faqs.routes.js';
+import customRequestsAdminRoutes from './routes/customRequestsAdmin.routes.js';
 import passportReviewRoutes from './routes/passportReview.routes.js';
 import notificationsRoutes from './routes/notifications.routes.js';
 import { startDepositPlansJob } from './jobs/depositPlans.job.js';
@@ -278,6 +279,7 @@ app.use('/api/superadmin/payout-details', authenticateSuperadmin, payoutDetailsA
 app.use('/api/superadmin/deposit-plans', authenticateSuperadmin, depositPlansAdminRouter);
 app.use('/api/superadmin/faqs', authenticateSuperadmin, faqsAdminRouter);
 app.use('/api/superadmin/passports', authenticateSuperadmin, passportReviewRoutes);
+app.use('/api/superadmin/custom-requests', authenticateSuperadmin, customRequestsAdminRoutes);
 app.use('/api/notifications', notificationsRoutes);
 app.use('/api/superadmin', superadminRoutes);
 app.use('/api/savings', savingsRoutes);

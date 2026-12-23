@@ -276,12 +276,16 @@ mock.module(APP('services/email.service.js'), {
   namedExports: {
     sendBroadcastEmail: async () => ({}), sendPasswordResetEmail: async () => ({}),
     sendAgentBookingNotificationEmail: async () => ({}),
+    sendCustomRequestReplyEmail: async () => ({}),
     sendBrandedEmail: async (mail) => { if (spies.emailError) throw spies.emailError; spies.emails.push(mail); return {}; },
     escapeEmailHtml: (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
   },
 });
 mock.module(APP('middleware/auth.middleware.js'), {
-  namedExports: { requireAuth: (req, _res, next) => next(), verifyToken: (req, _res, next) => next() },
+  namedExports: {
+    requireAuth: (req, _res, next) => next(), verifyToken: (req, _res, next) => next(),
+    requireUserType: () => (req, _res, next) => next(),
+  },
 });
 
 // ── Helpers ─────────────────────────────────────────────────────────────────

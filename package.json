@@ -17,6 +17,7 @@
     "test:documents": "node --test --experimental-test-module-mocks \"tests/documents/*.test.mjs\"",
     "test:faqs": "node --test --experimental-test-module-mocks \"tests/faqs/*.test.mjs\"",
     "test:passports": "node --test --experimental-test-module-mocks \"tests/passports/*.test.mjs\"",
+    "test:customrequests": "node --test --experimental-test-module-mocks \"tests/customRequests/*.test.mjs\"",
     "test:whatsapp": "node --test --experimental-test-module-mocks \"tests/whatsapp/*.test.mjs\"",
     "whatsapp:templates": "node scripts/whatsapp/setupTemplates.mjs"
   },

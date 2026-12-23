@@ -1,5 +1,6 @@
 import { resolveTemplateSid } from '../services/whatsappTemplateSids.js';
 import { notifyNewCustomRequest, notifyOfferAccepted } from '../services/whatsappAutoNotify.service.js';
+import { notifySuperadminsNewCustomRequest } from '../services/customRequestAdmin.service.js';
 import jwt from 'jsonwebtoken';
 import { supabaseAdmin as supabase } from '../config/supabase.js';
 import logger from '../config/logger.js';
@@ -200,6 +201,8 @@ export const createRequest = async (req, res) => {
 
     notifyAgentsOfRequest(agents);
     void notifyNewCustomRequest(agents.map((a) => a.id), parsed.details);
+    // Every request is emailed to the superadmins with the client's details (never throws).
+    void notifySuperadminsNewCustomRequest(reqRow.id);
     return res.status(201).json({ success: true, request_id: reqRow.id, notified_agents: agents.length });
   } catch (e) { return serverError(res, e, 'createRequest'); }
 };
@@ -605,6 +608,8 @@ export const createGuestRequest = async (req, res) => {
 
     notifyAgentsOfRequest(agents);
     void notifyNewCustomRequest(agents.map((a) => a.id), parsed.details);
+    // Every request is emailed to the superadmins with the client's details (never throws).
+    void notifySuperadminsNewCustomRequest(reqRow.id);
     return res.status(201).json({
       success: true, request_id: reqRow.id, ref: refCode(reqRow.id), notified_agents: agents.length,
     });
