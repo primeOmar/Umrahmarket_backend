@@ -22,6 +22,7 @@ import { loadOpenRequests } from './customRequestLifecycle.service.js';
 import { CUSTOM_REQUEST_TEMPLATES } from './whatsappAutoNotify.service.js';
 import { CLIENT_OFFER_TEMPLATES, isOfferMessage } from './customOfferNotify.service.js';
 import { templateSid } from './whatsappNotify.js';
+import { withClientCountry } from './customRequestCountry.service.js';
 import { friendlyTwilioError } from './twilioWhatsApp.config.js';
 
 const SITE = () => (process.env.FRONTEND_URL || process.env.APP_URL || 'https://www.umrahmarket.net').replace(/\/+$/, '');
@@ -56,6 +57,8 @@ export function describeDetails(d = {}) {
     ? `${d.budget_currency || 'USD'} ${Number(d.budget).toLocaleString('en-US')} ${d.budget_per_person === false ? 'total' : 'per person'}`
     : null;
   return [
+    ['Client from', d.client_country || null],
+    ['Quote for', d.about_package?.name || null],
     ['Travel month', monthLabel(d.travel_month) ? `${monthLabel(d.travel_month)}${d.flexible_dates ? ' (flexible)' : ''}` : (d.flexible_dates ? 'Flexible' : null)],
     ['Travellers', travellers || null],
     ['Travelling as', GROUP_LABEL[d.group_type] || null],
@@ -276,7 +279,7 @@ export async function notifySuperadminsNewCustomRequest(requestId) {
     const recipients = await superadminAlertEmails();
     const mail = buildEmail({
       ref, client: who, audience: reqRow.audience, agentCount: agentIds.length, agentNames,
-      details: reqRow.details || {}, createdAt: reqRow.created_at,
+      details: withClientCountry(reqRow.details, who.phone), createdAt: reqRow.created_at,
     });
 
     const results = await Promise.allSettled(recipients.map((to) => sendBrandedEmail({ to, ...mail })));
@@ -285,7 +288,7 @@ export async function notifySuperadminsNewCustomRequest(requestId) {
       if (r.status === 'rejected') logger.error('[custom-request-admin] email failed', { to: recipients[i], ref, error: r.reason?.message });
     });
 
-    const summary = describeDetails(reqRow.details || {}).filter(([k]) => ['Travel month', 'Travellers', 'Budget'].includes(k)).map(([, v]) => v).join(', ');
+    const summary = describeDetails(withClientCountry(reqRow.details, who.phone)).filter(([k]) => ['Client from', 'Travel month', 'Travellers', 'Budget'].includes(k)).map(([, v]) => v).join(', ');
     await notifyAdmins('admin_action_required', {
       item: `Custom request #${ref}`,
       details: `${who.name || 'A client'} sent a custom package request${summary ? ` (${summary})` : ''}.`,
@@ -377,7 +380,7 @@ export async function listCustomRequestsForAdmin({ status = 'open', limit = 100 
         updatedAt: r.updated_at,
         client: { id: r.client_id || null, ...clientContact(c, r) },
         details: r.details || {},
-        detailRows: describeDetails(r.details || {}),
+        detailRows: describeDetails(withClientCountry(r.details, clientContact(c, r).phone)),
         stats: {
           sentTo: mine.length,
           viewed: mine.filter((x) => x.status !== 'new' || x.viewed_at).length,

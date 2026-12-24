@@ -65,7 +65,7 @@ export async function closeBookedRequests(requests) {
 export async function loadOpenRequests({ clientId = null } = {}) {
   const rows = await allPages(() => {
     const q = supabase.from('custom_package_requests')
-      .select('id, client_id, audience, details, status, created_at, updated_at').eq('status', 'open');
+      .select('id, client_id, guest_whatsapp, audience, details, status, created_at, updated_at').eq('status', 'open');
     return (clientId ? q.eq('client_id', clientId) : q).order('created_at', { ascending: false });
   });
   return closeBookedRequests(rows);

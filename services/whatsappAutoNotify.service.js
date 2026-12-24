@@ -13,6 +13,7 @@
 import { supabaseAdmin as supabase } from '../config/supabase.js';
 import logger from '../config/logger.js';
 import { notifyProfile, templateSid } from './whatsappNotify.js';
+import { withClientCountry } from './customRequestCountry.service.js';
 
 const DAY = 24 * 60 * 60 * 1000;
 const REMIND_EVERY = 3 * DAY;
@@ -74,6 +75,7 @@ export function requestSummary(d = {}) {
   if (d.children) people.push(`${d.children} child${d.children === 1 ? '' : 'ren'}`);
   if (d.infants) people.push(`${d.infants} infant${d.infants === 1 ? '' : 's'}`);
   if (people.length) parts.push(people.join(', '));
+  if (d.client_country) parts.push(d.client_country);
   if (d.travel_month) {
     const [y, m] = d.travel_month.split('-').map(Number);
     parts.push(`${MONTHS[m - 1]} ${y}${d.flexible_dates ? ' (flexible)' : ''}`);
@@ -132,12 +134,13 @@ export async function sendCustomRequestToAgent(agentId, requestId) {
     if (!key) return { ok: false, reason: 'template' };
     const [{ data: agent }, { data: reqRow }] = await Promise.all([
       supabase.from('profiles').select('id, first_name, company_name, phone, whatsapp_opt_in').eq('id', agentId).maybeSingle(),
-      supabase.from('custom_package_requests').select('id, details').eq('id', requestId).maybeSingle(),
+      supabase.from('custom_package_requests').select('id, client_id, guest_whatsapp, details').eq('id', requestId).maybeSingle(),
     ]);
     if (!reqRow) return { ok: false, reason: 'not_found' };
+    const { data: client } = reqRow.client_id ? await supabase.from('profiles').select('phone').eq('id', reqRow.client_id).maybeSingle() : { data: null };
     if (!agent?.phone) return { ok: false, reason: 'no_phone' };
     if (agent.whatsapp_opt_in === false) return { ok: false, reason: 'opted_out' };
-    const r = await notifyProfile(key, agentId, requestValues(agent, reqRow.details || {}, requestId), { event: 'superadmin_custom_request' });
+    const r = await notifyProfile(key, agentId, requestValues(agent, withClientCountry(reqRow.details, client?.phone ?? reqRow.guest_whatsapp), requestId), { event: 'superadmin_custom_request' });
     return r?.ok ? { ok: true, template: key } : { ok: false, reason: 'failed', error: r?.error };
   } catch (err) {
     logger.warn('[whatsappAutoNotify] single custom request send failed', { agentId, requestId, error: err.message });

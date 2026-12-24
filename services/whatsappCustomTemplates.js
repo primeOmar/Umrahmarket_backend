@@ -111,7 +111,7 @@ export function validateDefinition(raw = {}, { isNew = true } = {}) {
 }
 
 const friendlyLint = (p) => p
-  .replace('body starts with a variable', 'The message can\'t start with a placeholder: put a word before it (e.g. "Hello {name}").')
+  .replace('body starts with a variable', 'The message can\'t start with a placeholder: put a word before it (e.g. "Assalamu alaikum {name}").')
   .replace('body ends with a variable', 'The message can\'t end with a placeholder: add a few words or a full stop sentence after it.')
   .replace('two variables side by side', 'Two placeholders can\'t be next to each other: put words between them.')
   .replace('marketing template without an opt-out line', 'Marketing messages need an opt-out line.');

@@ -10,15 +10,19 @@ import { sendWhatsAppTemplate } from '../services/whatsappService.js';
 import { sendCustomRequestReplyEmail } from '../services/email.service.js';
 import { maskContactDeep, maskContactText } from '../services/contactRedaction.service.js';
 import { notify } from '../services/push.service.js';
+import { inboxAgentReply, inboxNewRequest, inboxOfferDecision, inboxRequestSent, inboxRequestUpdated } from '../services/customRequestInbox.service.js';
 import { notifyClientOfOffer } from '../services/customOfferNotify.service.js';
 import { OfferError, dropPrivatePackage, isPrivatePackage, resolveOfferPackage } from '../services/customOfferPackage.service.js';
-import { resolvePriceTiers } from '../services/pricing.service.js';
+import { readStays } from '../services/customOfferStays.service.js';
+import { isPackageExpired } from '../utils/packageExpiry.js';
+import { deriveClientCountry, isCountryPricingAvailable, resolvePriceTiers } from '../services/pricing.service.js';
+import { clientCountry, passportCountry, priceCountry, withClientCountry } from '../services/customRequestCountry.service.js';
 import { addRecipients, closeBookedRequests, inChunks, loadOpenRequests } from '../services/customRequestLifecycle.service.js';
 
-const notifyAgentsOfRequest = (agents) => notify(agents.map((a) => a.id), {
+const notifyAgentsOfRequest = (agents, country) => notify(agents.map((a) => a.id), {
   kind: 'request',
   title: 'New custom package request',
-  body: 'A pilgrim is asking agents for a custom Umrah package.',
+  body: `A pilgrim${country ? ` (${country})` : ''} is asking agents for a custom Umrah package.`,
   route: '/agent/messages',
 });
 
@@ -78,6 +82,9 @@ function sanitizeDetails(raw = {}) {
   }
   if (raw.flexible_dates === true) d.flexible_dates = true;
 
+  const passport = passportCountry(raw.passport_country);
+  if (passport) d.passport_country = passport;
+
   const adults = int(raw.adults, 0, 100);
   const children = int(raw.children, 0, 100);
   const infants = int(raw.infants, 0, 100);
@@ -108,6 +115,28 @@ function sanitizeDetails(raw = {}) {
   return { details: d };
 }
 
+// The package a client wants a quote for (it has no price for their passport,
+// or they want it changed). Kept as { id, name, agent_id } in the details.
+// `before` is the saved request: an app that does not send these two fields
+// keeps what was there.
+async function addQuoteDetails(raw, details, before = {}) {
+  if (raw?.passport_country === undefined && before.passport_country) details.passport_country = before.passport_country;
+  const id = raw?.about_package?.id;
+  const old = before.about_package;
+  if (raw?.about_package === undefined || (old && id === old.id)) {
+    if (old) details.about_package = old;
+    return null;
+  }
+  if (typeof id !== 'string' || !id) return null;
+  const { data: p } = await supabase.from('packages')
+    .select('id, name, created_by, status, available_from').eq('id', id).maybeSingle();
+  if (p?.status !== 'Active' || isPackageExpired(p)) return 'That package is no longer available. Remove it from your request, or choose another one.';
+  details.about_package = { id: p.id, name: p.name, agent_id: p.created_by };
+  return null;
+}
+// The agent of that package always gets the request.
+const askedAgents = (body, details) => [...(Array.isArray(body?.agent_ids) ? body.agent_ids : []), details.about_package?.agent_id].filter(Boolean);
+
 const agentLabel = (p) => p?.company_name || [p?.first_name, p?.last_name].filter(Boolean).join(' ') || 'Agent';
 // Key order and missing values do not count as a change.
 const sameDetails = (a, b) => {
@@ -137,14 +166,7 @@ function sanitizeOffer(raw) {
   for (const k of ['departure_date', 'return_date']) {
     if (/^\d{4}-\d{2}-\d{2}$/.test(raw[k] ?? '')) o[k] = raw[k];
   }
-  const mkHotel = cleanText(raw.makkah_hotel, 120);
-  const mdHotel = cleanText(raw.madinah_hotel, 120);
-  if (mkHotel) o.makkah_hotel = mkHotel;
-  if (mdHotel) o.madinah_hotel = mdHotel;
-  const mk = int(raw.makkah_stars, 1, 5);
-  const md = int(raw.madinah_stars, 1, 5);
-  if (mk) o.makkah_stars = mk;
-  if (md) o.madinah_stars = md;
+  readStays(raw, o, cleanText);
   for (const k of ['adult_price', 'child_price', 'infant_price']) {
     const p = money(raw[k]);
     if (p) o[k] = p;
@@ -154,6 +176,8 @@ function sanitizeOffer(raw) {
   o.currency = 'USD';
   const inc = list(raw.inclusions, 40, 120);
   const exc = list(raw.exclusions, 40, 120);
+  const high = list(raw.highlights, 30, 120);
+  if (high.length) o.highlights = high;
   if (inc.length) o.inclusions = inc;
   if (exc.length) o.exclusions = exc;
   return o;
@@ -217,8 +241,11 @@ export const createRequest = async (req, res) => {
       .select('id', { count: 'exact', head: true }).eq('client_id', clientId).gte('created_at', since);
     if ((count ?? 0) >= DAILY_LIMIT) return fail(res, 'You have reached the daily request limit. Please try again tomorrow.', 429);
 
-    if (audience === 'selected' && !req.body?.agent_ids?.length) return fail(res, 'Select at least one agent.');
-    const agents = await findAgents(audience, req.body?.agent_ids);
+    const quoteError = await addQuoteDetails(req.body?.details, parsed.details);
+    if (quoteError) return fail(res, quoteError, 409);
+    const agentIds = askedAgents(req.body, parsed.details);
+    if (audience === 'selected' && !agentIds.length) return fail(res, 'Select at least one agent.');
+    const agents = await findAgents(audience, agentIds);
     if (!agents.length) return fail(res, 'No eligible agents found for this request.', 404);
 
     const { data: reqRow, error } = await supabase.from('custom_package_requests')
@@ -243,10 +270,13 @@ export const createRequest = async (req, res) => {
       throw rcpErr;
     }
 
-    notifyAgentsOfRequest(agents);
-    void notifyNewCustomRequest(agents.map((a) => a.id), parsed.details, reqRow.id);
+    const told = withClientCountry(parsed.details, req.user.phone);
+    notifyAgentsOfRequest(agents, told.client_country);
+    void inboxNewRequest(agents.map((a) => a.id), reqRow.id, told);
+    void notifyNewCustomRequest(agents.map((a) => a.id), told, reqRow.id);
     // Every request is emailed to the superadmins with the client's details (never throws).
     void notifySuperadminsNewCustomRequest(reqRow.id);
+    await inboxRequestSent(clientId, reqRow.id, agents.length); // in the bell as soon as the page refreshes it
     return res.status(201).json({ success: true, request_id: reqRow.id, notified_agents: agents.length });
   } catch (e) { return serverError(res, e, 'createRequest'); }
 };
@@ -266,13 +296,15 @@ export const updateRequest = async (req, res) => {
     const [reqRow] = found.status === 'open' ? await closeBookedRequests([found]) : [];
     if (!reqRow) return fail(res, 'This request is no longer open, so it cannot be edited.', 409);
 
+    const quoteError = await addQuoteDetails(req.body?.details, parsed.details, reqRow.details ?? {});
+    if (quoteError) return fail(res, quoteError, 409);
     const audience = reqRow.audience === 'all' || req.body?.audience === 'all' ? 'all' : 'selected';
     const widened = audience !== reqRow.audience;
     const { data: rcps, error: rcpErr } = await supabase.from('custom_request_recipients')
       .select('id, agent_id, status, client_decision').eq('request_id', reqRow.id);
     if (rcpErr) throw rcpErr;
     const have = new Set((rcps ?? []).map((r) => r.agent_id));
-    const added = (widened || audience === 'selected' ? await findAgents(audience, req.body?.agent_ids) : [])
+    const added = (widened || audience === 'selected' ? await findAgents(audience, askedAgents(req.body, parsed.details)) : [])
       .filter((a) => !have.has(a.id));
 
     const changed = !sameDetails(parsed.details, reqRow.details);
@@ -299,6 +331,7 @@ export const updateRequest = async (req, res) => {
       });
       const last = editedAt(reqRow);
       if (have.size && (!last || Date.now() - Date.parse(last) > EDIT_NOTICE_GAP_MS)) {
+        void inboxRequestUpdated([...have], reqRow.id);
         notify([...have], {
           kind: 'request',
           title: 'Custom package request updated',
@@ -308,8 +341,10 @@ export const updateRequest = async (req, res) => {
       }
     }
     if (added.length) {
-      notifyAgentsOfRequest(added);
-      void notifyNewCustomRequest(added.map((a) => a.id), parsed.details, reqRow.id);
+      const told = withClientCountry(parsed.details, req.user.phone);
+      notifyAgentsOfRequest(added, told.client_country);
+      void inboxNewRequest(added.map((a) => a.id), reqRow.id, told);
+      void notifyNewCustomRequest(added.map((a) => a.id), told, reqRow.id);
     }
     return res.json({ success: true, changed: true, notified_agents: added.length });
   } catch (e) { return serverError(res, e, 'updateRequest'); }
@@ -326,6 +361,21 @@ async function markOffersViewed(ids, at) {
       return [];
     });
   } catch (e) { logger.warn('Custom requests: could not record offer views', { error: e?.message }); }
+}
+
+// What the offer card needs from the package, and whether checkout would take it.
+function offerPackage(x, packages, loaded, agentApproved, countries) {
+  if (!x.package_id) return { bookable: false, package: null };
+  const p = packages.get(x.package_id);
+  const first = Array.isArray(p?.image_urls) ? p.image_urls[0] : null;
+  return {
+    bookable: !loaded || (!!p && agentApproved && (p.status === 'Active' || isPrivatePackage(p)) && !isPackageExpired(p)
+      && countries.every((c) => isCountryPricingAvailable(p, c))),
+    package: p ? {
+      image: (typeof first === 'string' ? first : first?.secure_url || first?.url) || null,
+      highlights: Array.isArray(p.highlights) ? maskContactDeep(p.highlights.filter((h) => typeof h === 'string').slice(0, 6)) : [],
+    } : null,
+  };
 }
 
 // GET /api/inquiries/mine — client's requests + agent proposals
@@ -347,16 +397,19 @@ export const listMyRequests = async (req, res) => {
     const responded = (rcps ?? []).filter((r) => r.status === 'responded');
     const agentIds = [...new Set(responded.map((r) => r.agent_id))];
     const { data: profs } = agentIds.length
-      ? await supabase.from('profiles').select('id, company_name, first_name, last_name, agent_number').in('id', agentIds)
+      ? await supabase.from('profiles').select('id, company_name, first_name, last_name, approved').in('id', agentIds)
       : { data: [] };
     const profMap = new Map((profs ?? []).map((p) => [p.id, p]));
 
-    // A linked package is booked at its current price, so show that one.
-    const linkedIds = [...new Set(responded.filter((r) => r.package_id && !r.offer?.private_package).map((r) => r.package_id))];
-    const { data: linked } = linkedIds.length
-      ? await supabase.from('packages').select('id, price, price_tiers, status').in('id', linkedIds)
+    const packageIds = [...new Set(responded.map((r) => r.package_id).filter(Boolean))];
+    const { data: linked, error: pkgErr } = packageIds.length
+      ? await supabase.from('packages').select('id, price, price_tiers, country_pricing, status, available_from, image_urls, highlights').in('id', packageIds)
       : { data: [] };
-    const linkedPrices = new Map((linked ?? []).filter((p) => !isPrivatePackage(p)).map((p) => [p.id, resolvePriceTiers(p)]));
+    if (pkgErr) logger.warn('Custom requests: offer packages not loaded', { error: pkgErr.message });
+    const packages = new Map((linked ?? []).map((p) => [p.id, p]));
+    // A linked package is booked at its current price for the client's country, so show that one.
+    const payCountry = deriveClientCountry(req.user.phone);
+    const linkedPrices = new Map((linked ?? []).filter((p) => !isPrivatePackage(p)).map((p) => [p.id, resolvePriceTiers(p, payCountry)]));
     for (const r of responded) {
       const t = r.offer?.private_package ? null : linkedPrices.get(r.package_id);
       if (!(t?.adult > 0)) continue;
@@ -379,7 +432,8 @@ export const listMyRequests = async (req, res) => {
           responses: mine.filter((x) => x.status === 'responded').map((x) => ({
             id: x.id,
             agent_name: maskContactText(agentLabel(profMap.get(x.agent_id))),
-            agent_number: profMap.get(x.agent_id)?.agent_number ?? null,
+            agent_approved: profMap.get(x.agent_id)?.approved === true,
+            ...offerPackage(x, packages, !pkgErr, profMap.get(x.agent_id)?.approved === true, [payCountry, priceCountry(r.details, req.user.phone)]),
             message: maskContactText(x.message), price: x.price, package_id: x.package_id, responded_at: x.responded_at,
             offer: maskContactDeep(x.offer ?? null), client_decision: x.client_decision ?? null,
           })),
@@ -419,6 +473,7 @@ export const decideOffer = async (req, res) => {
       throw error;
     }
     if (accept) void notifyOfferAccepted(rcp.id);
+    void inboxOfferDecision(rcp.agent_id, reqRow.id, accept);
     notify([rcp.agent_id], {
       kind: 'offer',
       title: accept ? 'Your offer was accepted' : 'Your offer was declined',
@@ -473,7 +528,7 @@ async function agentInbox(agent) {
   const wonIds = (won ?? []).map((r) => r.request_id);
   const { data: wonReqs, error: wonErr } = wonIds.length
     ? await supabase.from('custom_package_requests')
-      .select('id, audience, details, status, created_at, updated_at').in('id', wonIds).eq('status', 'accepted')
+      .select('id, client_id, guest_whatsapp, audience, details, status, created_at, updated_at').in('id', wonIds).eq('status', 'accepted')
     : { data: [] };
   if (wonErr) throw wonErr;
 
@@ -487,16 +542,33 @@ async function agentInbox(agent) {
 
 const unreadIn = (inbox) => inbox.filter(({ rcp, request }) => rcp.status === 'new' && request.status === 'open').length;
 
-// GET /api/inquiries/agent/incoming — anonymised: no client identity
+/** Map<client id, phone>. Only ever used to work out the country. */
+async function phonesOf(requests) {
+  const ids = [...new Set(requests.map((q) => q.client_id).filter(Boolean))];
+  const rows = await inChunks(ids, async (chunk) => {
+    const { data, error } = await supabase.from('profiles').select('id, phone').in('id', chunk);
+    if (error) logger.warn('Custom requests: client countries not loaded', { error: error.message });
+    return data ?? [];
+  });
+  return new Map(rows.map((p) => [p.id, p.phone]));
+}
+
+// Another agent's package is not shown: that is between the client and its agent.
+const detailsFor = (agentId, { about_package: about, ...d } = {}) => (about?.agent_id === agentId ? { ...d, about_package: { id: about.id, name: about.name } } : d);
+
+// GET /api/inquiries/agent/incoming — anonymised: the client's country, but no identity
 export const listIncoming = async (req, res) => {
   try {
     const inbox = await agentInbox(req.user);
+    const phones = await phonesOf(inbox.map((x) => x.request));
+    const phoneOf = (q) => phones.get(q.client_id) ?? q.guest_whatsapp;
     return res.json({
       success: true,
       approved: req.user.approved === true,
       unread: unreadIn(inbox),
       requests: inbox.map(({ rcp: r, request: q }) => ({
-        recipient_id: r.id, ref: refCode(r.request_id), audience: q.audience, details: q.details,
+        recipient_id: r.id, ref: refCode(r.request_id), audience: q.audience, details: detailsFor(req.user.id, q.details ?? {}),
+        client_country: clientCountry(q.details, phoneOf(q)), price_country: priceCountry(q.details, phoneOf(q)),
         request_status: q.status, my_status: r.status, my_message: r.message, my_price: r.price,
         // A private package is not in the agent's list: show the one it was made from.
         my_package_id: r.offer?.private_package ? (r.offer.source_package_id ?? null) : r.package_id, my_offer: r.offer ?? null, client_decision: r.client_decision ?? null,
@@ -544,20 +616,27 @@ export const respond = async (req, res) => {
 
   try {
     const { data: rcp, error } = await supabase.from('custom_request_recipients')
-      .select('id, request_id, client_decision').eq('id', req.params.recipientId).eq('agent_id', agentId).maybeSingle();
+      .select('id, request_id, status, client_decision').eq('id', req.params.recipientId).eq('agent_id', agentId).maybeSingle();
     if (error) throw error;
     if (!rcp) return fail(res, 'Request not found.', 404);
     if (rcp.client_decision) return fail(res, 'The client has already responded to this offer.', 409);
 
     const { data: reqRow } = await supabase.from('custom_package_requests')
-      .select('id, status, client_id, created_at, guest_whatsapp, guest_email').eq('id', rcp.request_id).maybeSingle();
+      .select('id, status, client_id, details, created_at, guest_whatsapp, guest_email').eq('id', rcp.request_id).maybeSingle();
     if (reqRow?.status !== 'open' || !(await closeBookedRequests([reqRow])).length) {
       return fail(res, 'This request is no longer open. The pilgrim accepted an offer or booked a package.', 409);
     }
 
+    let phone = reqRow.guest_whatsapp;
+    if (reqRow.client_id && !decline) {
+      const { data: client, error: clientErr } = await supabase.from('profiles').select('phone').eq('id', reqRow.client_id).maybeSingle();
+      if (clientErr) throw clientErr; // the price depends on it
+      phone = client?.phone;
+    }
     const resolved = decline ? { offer: null, package_id: null, linked_id: null } : await resolveOfferPackage({
       rcpId: rcp.id, ref: refCode(rcp.request_id), agent: req.user, hasClient: !!reqRow.client_id,
       offer: offerHasContent ? offer : null, price: price > 0 ? price : null, packageId, makePublic,
+      country: priceCountry(reqRow.details, phone), payCountry: deriveClientCountry(phone),
     });
     if (decline) await dropPrivatePackage(rcp.id);
     const headline = resolved.offer?.adult_price ?? null;
@@ -603,6 +682,7 @@ export const respond = async (req, res) => {
     }
     if (reqRow.client_id) {
       void notifyClientOfOffer(rcp.id); // WhatsApp + email; never throws
+      void inboxAgentReply(reqRow.client_id, reqRow.id, { agentName, decline, updated: rcp.status === 'responded', price: headline, recipientId: rcp.id });
     }
 
     return res.json({
@@ -751,8 +831,10 @@ export const createGuestRequest = async (req, res) => {
       throw rcpErr;
     }
 
-    notifyAgentsOfRequest(agents);
-    void notifyNewCustomRequest(agents.map((a) => a.id), parsed.details, reqRow.id);
+    const told = withClientCountry(parsed.details, whatsapp);
+    notifyAgentsOfRequest(agents, told.client_country);
+    void inboxNewRequest(agents.map((a) => a.id), reqRow.id, told);
+    void notifyNewCustomRequest(agents.map((a) => a.id), told, reqRow.id);
     // Every request is emailed to the superadmins with the client's details (never throws).
     void notifySuperadminsNewCustomRequest(reqRow.id);
     return res.status(201).json({

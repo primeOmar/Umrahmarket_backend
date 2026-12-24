@@ -6,7 +6,8 @@ import { supabaseAdmin as supabase } from '../config/supabase.js';
 import logger from '../config/logger.js';
 import { sendBrandedEmail, escapeEmailHtml as esc } from './email.service.js';
 import { maskContactText } from './contactRedaction.service.js';
-import { resolvePriceTiers } from './pricing.service.js';
+import { stayLines } from './customOfferStays.service.js';
+import { deriveClientCountry, resolvePriceTiers } from './pricing.service.js';
 import { cleanVar, notifyProfile, templateSid } from './whatsappNotify.js';
 
 // Newest first: client_custom_offer has a button that opens the request;
@@ -40,11 +41,11 @@ async function load(recipientId) {
     supabase.from('profiles').select('company_name, first_name, last_name').eq('id', rcp.agent_id).maybeSingle(),
     // A linked package is booked at its current price.
     rcp.package_id && !rcp.offer?.private_package
-      ? supabase.from('packages').select('id, price, price_tiers').eq('id', rcp.package_id).maybeSingle() : { data: null },
+      ? supabase.from('packages').select('id, price, price_tiers, country_pricing').eq('id', rcp.package_id).maybeSingle() : { data: null },
   ]);
   const o = { ...(rcp.offer || {}) };
   if (o.adult_price == null && rcp.price != null) o.adult_price = rcp.price;
-  const t = pkg ? resolvePriceTiers(pkg) : null;
+  const t = pkg ? resolvePriceTiers(pkg, deriveClientCountry(client?.phone)) : null;
   if (t?.adult > 0) Object.assign(o, { adult_price: t.adult, child_price: t.child, infant_price: t.infant });
   return { rcp, reqRow, client, agentName: agentLabel(agent), offer: o };
 }
@@ -81,7 +82,6 @@ function offerRows(offer, details = {}) {
   const total = people && going.every((t) => t.price != null) ? going.reduce((s, t) => s + t.n * t.price, 0) : null;
   const prices = tiers.filter(([, , key]) => offer[key] != null).map(([label, , key]) => [`${label} price`,
     key === 'adult_price' && offer.package_price?.adult > offer.adult_price ? `${usd(offer[key])} (offer price, normally ${usd(offer.package_price.adult)})` : usd(offer[key])]);
-  const hotel = (name, stars) => (name ? `${name}${stars ? ` (${stars}★)` : ''}` : null);
   return [
     ['Package', offer.package_name],
     ...prices,
@@ -89,8 +89,8 @@ function offerRows(offer, details = {}) {
     ['Route', ROUTES[offer.route]],
     ['Dates', [offer.departure_date, offer.return_date].filter(Boolean).join(' to ')],
     ['Nights', offer.nights],
-    ['Makkah hotel', hotel(offer.makkah_hotel, offer.makkah_stars)],
-    ['Madinah hotel', hotel(offer.madinah_hotel, offer.madinah_stars)],
+    ...stayLines(offer),
+    ['Highlights', offer.highlights?.join(', ')],
     ['Included', offer.inclusions?.join(', ')],
     ['Not included', offer.exclusions?.join(', ')],
   ].filter(([, v]) => v).map(([k, v]) => [k, maskContactText(String(v))]);

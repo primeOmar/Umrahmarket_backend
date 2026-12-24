@@ -239,16 +239,17 @@ async function resolveTravelWindow(packageId) {
   let travelDate = todayUTC();
   let title = null;
   try {
-    const { data } = await supabaseAdmin
+    const { data, error } = await supabaseAdmin
       .from('packages')
-      .select('available_from, title')
+      .select('available_from, name')
       .eq('id', packageId)
       .single();
+    if (error) throw error;
     if (data?.available_from) {
       const t = parseDateOnly(data.available_from);
       if (t) travelDate = t;
     }
-    title = data?.title || null;
+    title = data?.name || null;
   } catch (e) {
     logger.warn('Could not load package for passport check', { packageId, error: e.message });
   }
