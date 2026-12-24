@@ -1,11 +1,13 @@
 import express from 'express';
-import crypto from 'crypto';
 import validatorLib from 'validator';
 import bcrypt from 'bcryptjs';
 import { supabaseAdmin, createAuthClient } from '../config/supabase.js';
 import { createClient } from '@supabase/supabase-js';
 import config from '../config/security.config.js';
-import { sendVerificationEmail, sendPasswordResetEmail } from '../services/email.service.js';
+import { sendPasswordResetEmail } from '../services/email.service.js';
+import {
+  EMAIL_VERIFY_RESEND_COOLDOWN_MS, FRONTEND_BASE_URL, hashToken, issueVerificationEmail,
+} from '../services/emailVerification.service.js';
 import { notifyNewAgent } from '../services/agentVerification.service.js';
 import logger, { 
   logAuthAttempt, 
@@ -98,69 +100,6 @@ const recordFailedLogin = (email, ip) => {
 
 const resetLoginAttempts = (email) => {
   loginAttempts.delete(email);
-};
-
-// ===========================================
-// Email Confirmation Helpers
-// ===========================================
-// Independent of Supabase Auth's own "confirm email" mechanism — we
-// auto-confirm the Supabase side (see registration handlers) so login is
-// never blocked by an unclicked link, and track our own verification state
-// on `profiles.email_verified`, gated by a hashed, expiring token.
-const EMAIL_VERIFY_TOKEN_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
-const EMAIL_VERIFY_RESEND_COOLDOWN_MS = 60 * 1000; // 60 seconds between resends
-
-const hashToken = (rawToken) => crypto.createHash('sha256').update(rawToken).digest('hex');
-
-const getFrontendBaseUrl = () => {
-  const explicit = (
-    process.env.FRONTEND_URL ||
-    process.env.APP_URL ||
-    process.env.WEB_APP_URL ||
-    ''
-  ).trim();
-
-  if (explicit) return explicit.replace(/\/$/, '');
-
-  const origins = (config.cors.allowedOrigins || []).map((o) => String(o).trim()).filter(Boolean);
-  if (!origins.length) return 'http://localhost:5173';
-
-  if (process.env.NODE_ENV === 'production') {
-    const nonLocal = origins.find((o) => !/localhost|127\.0\.0\.1/i.test(o));
-    if (nonLocal) return nonLocal.replace(/\/$/, '');
-  }
-
-  return origins[0].replace(/\/$/, '');
-};
-
-const FRONTEND_BASE_URL = getFrontendBaseUrl();
-
-// Generates a fresh verification token, stores its hash on the profile, and
-// fires off the branded confirmation email. Never throws — email delivery
-// failures are logged but must not block registration/login.
-const issueVerificationEmail = async ({ userId, email, firstName }) => {
-  try {
-    const rawToken = crypto.randomBytes(32).toString('hex');
-
-    const { error } = await supabaseAdmin
-      .from('profiles')
-      .update({
-        email_verify_token_hash: hashToken(rawToken),
-        email_verify_expires_at: new Date(Date.now() + EMAIL_VERIFY_TOKEN_TTL_MS).toISOString(),
-        email_verify_last_sent_at: new Date().toISOString(),
-      })
-      .eq('id', userId);
-
-    if (error) {
-      logger.error('Failed to store email verification token', { error: error.message, userId });
-      return;
-    }
-
-    const verifyUrl = `${FRONTEND_BASE_URL}/verify-email?token=${rawToken}`;
-    await sendVerificationEmail({ to: email, firstName, verifyUrl });
-  } catch (err) {
-    logger.error('Failed to send verification email', { error: err.message, userId, email });
-  }
 };
 
 // ===========================================
@@ -1063,6 +1002,8 @@ router.post(
       }
 
       resetLoginAttempts(authUser.email);
+      // Accounts opened by the Umrah waiting list start without a password.
+      await supabaseAdmin.from('umrah_waitlist').update({ needs_password: false }).eq('user_id', authUser.id);
 
       const { data: profile } = await supabaseAdmin
         .from('profiles')

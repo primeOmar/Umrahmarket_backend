@@ -7,6 +7,7 @@ import {
   notifyAfterAutoCheck, listMine, hasImage, PassportReviewError,
 } from '../services/passportReview.service.js';
 import { evaluatePassportStatusForBooking } from '../services/passportStatus.service.js';
+import { CONFIRMED, WaitlistError, passportView, passportsOf } from '../services/umrahWaitlist.service.js';
 
 const MAX_ATTEMPTS = 3;
 const MIN_VALIDITY_MONTHS = 6;
@@ -634,6 +635,88 @@ export const getPassportStatusBatch = async (req, res) => {
   } catch (error) {
     logger.error('getPassportStatusBatch failed', { error: error.message, code: error.code });
     return res.status(500).json({ success: false, error: 'Could not load verification status.' });
+  }
+};
+
+// =============================================================================
+// Passports saved on the Umrah waiting list, reused when booking:
+// GET  /api/passport/saved?packageId=   those not yet used on this package
+// POST /api/passport/use-saved          { packageId, travelerIndex, savedId }
+// =============================================================================
+async function passportsOnPackage(userId, packageId) {
+  const { data, error } = await supabaseAdmin.from('passport_verifications')
+    .select('traveler_index, passport_number, verification_status, admin_review_status, face_photo_url')
+    .eq('user_id', userId).eq('package_id', packageId);
+  if (error) throw error;
+  return data || [];
+}
+// Refused by our team on this package: a new photo is needed, not the same one again.
+const blocksReuse = (row, travelerIndex) => row.traveler_index !== travelerIndex || row.admin_review_status === 'rejected';
+
+export const getSavedPassports = async (req, res) => {
+  try {
+    const travelerIndex = sanitizeTravelerIndex(req.query.travelerIndex);
+    const saved = (await passportsOf(req.userId)).filter((p) => CONFIRMED.has(p.verification_status));
+    if (!saved.length) return res.json({ success: true, data: [] });
+    const [{ minExpiry }, used] = await Promise.all([resolveTravelWindow(req.query.packageId), passportsOnPackage(req.userId, req.query.packageId)]);
+    const taken = new Set(used.filter((u) => blocksReuse(u, travelerIndex)).map((u) => String(u.passport_number).toUpperCase()));
+    return res.json({
+      success: true,
+      data: saved.filter((p) => !taken.has(p.passport_number)).map((p) => {
+        const v = passportView(p);
+        return { id: v.id, name: v.name, passportNumberMasked: v.passportNumberMasked, validForTrip: parseDateOnly(p.passport_expiry) >= minExpiry };
+      }),
+    });
+  } catch (error) {
+    // Only a shortcut: the pilgrim can always add the passport by hand.
+    if (!(error instanceof WaitlistError)) logger.error('getSavedPassports failed', { error: error.message });
+    return res.json({ success: true, data: [] });
+  }
+};
+
+export const useSavedPassport = async (req, res) => {
+  const userId = req.userId;
+  try {
+    const { packageId, savedId } = req.body;
+    const travelerIndex = sanitizeTravelerIndex(req.body.travelerIndex);
+    const p = (await passportsOf(userId)).find((x) => x.id === savedId && CONFIRMED.has(x.verification_status));
+    if (!p) return res.status(404).json({ success: false, error: 'That saved passport was not found. Please add the passport below.' });
+    const used = await passportsOnPackage(userId, packageId);
+    if (used.some((u) => String(u.passport_number).toUpperCase() === p.passport_number && blocksReuse(u, travelerIndex))) {
+      return res.status(409).json({ success: false, error: 'That passport can\'t be used here: it is already on this booking, or our team asked for a new photo.' });
+    }
+    const { travelDate, minExpiry } = await resolveTravelWindow(packageId);
+    if (!evaluateExpiry(p.passport_expiry, travelDate, minExpiry).valid) {
+      return res.json({
+        success: true, status: 'rejected', verified: false, canProceed: false, travelerIndex, reason: 'insufficient_validity',
+        message: 'This passport must be valid for at least 6 months after the travel date. Please renew it, then add the new one.',
+      });
+    }
+    const current = used.find((u) => u.traveler_index === travelerIndex);
+    if (current?.verification_status === 'verified' && current.admin_review_status !== 'rejected') {
+      return res.json({ success: true, status: 'verified', verified: true, canProceed: true, travelerIndex, facePhotoUrl: current.face_photo_url || null, message: 'Passport already verified for this traveler.' });
+    }
+    const verified = p.verification_status === 'verified';
+    const saved = await upsertVerification({
+      userId, packageId, travelerIndex, status: p.verification_status, verified,
+      input: {
+        passportNumber: p.passport_number, passportCountry: p.nationality, passportExpiry: p.passport_expiry,
+        surname: p.surname, givenNames: p.given_names, dateOfBirth: p.date_of_birth, nationality: p.nationality,
+      },
+      ocr: { mrz: p.mrz_raw, confidence: p.ocr_confidence }, stored: { key: p.image_key, url: p.image_url },
+      comparison: { score: verified ? 100 : null, details: p.match_details }, travelDate, attempts: 1,
+      failureReason: verified ? null : 'mismatch',
+    });
+    notifyAfterAutoCheck({ userId, packageId, travelerIndex });
+    return res.json({
+      success: true, status: p.verification_status, verified, canProceed: true, travelerIndex, nationality: p.nationality,
+      facePhotoUrl: saved.facePhotoUrl,
+      message: verified ? 'Your saved passport was used.' : 'Your saved passport was used. Our team will check it by hand.',
+    });
+  } catch (error) {
+    if (error instanceof WaitlistError) return res.status(error.status).json({ success: false, error: error.message });
+    logger.error('useSavedPassport failed', { userId, error: error.message });
+    return res.status(500).json({ success: false, error: 'Could not use the saved passport. Please add it below.' });
   }
 };
 

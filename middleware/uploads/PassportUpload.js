@@ -173,6 +173,14 @@ export async function deletePassportFilesFor(userId) {
   return removed;
 }
 
+/** Delete specific passport scans by key. */
+export async function deletePassportKeys(keys) {
+  const list = (keys || []).filter((k) => String(k).startsWith('passports/')).map((Key) => ({ Key }));
+  for (let i = 0; i < list.length; i += 1000) {
+    await R2.send(new DeleteObjectsCommand({ Bucket: PRIVATE_BUCKET, Delete: { Objects: list.slice(i, i + 1000), Quiet: true } }));
+  }
+}
+
 /**
  * Short-lived link to a PRIVATE passport scan (pilgrim, superadmin, or the
  * agent once the passport is released). Returns null without a key/bucket.

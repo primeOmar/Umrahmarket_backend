@@ -39,7 +39,7 @@ export const handleValidationErrors = (req, res, next) => {
 // ===========================================
 // Password Strength Validator
 // ===========================================
-const passwordStrengthValidator = (value) => {
+export const passwordStrengthValidator = (value) => {
   const { password } = config.security;
   
   if (value.length < password.minLength) {

@@ -230,6 +230,36 @@ export const TEMPLATES = [
     }),
   },
 
+  // ── Umrah waiting list ──────────────────────────────────────────────────────
+  {
+    key: 'waitlist_passport_received', audience: 'client', category: 'UTILITY',
+    envVar: 'WHATSAPP_TEMPLATE_WAITLIST_PASSPORT_RECEIVED',
+    vars: ['name', 'traveler'],
+    samples: { name: 'Amina', traveler: 'Amina Ali' },
+    description: 'A pilgrim on the Umrah waiting list saved a passport: we have it, and will message them when Umrah reopens.',
+    usedBy: 'services/umrahWaitlistNotify.service.js',
+    types: ({ site }) => ({
+      'twilio/call-to-action': {
+        body: 'Assalamu alaikum {{1}}, we have received the passport for {{2}} and you are on the UmrahMarket waiting list. We will message you when Umrah reopens. This is not a booking and nothing has been charged.',
+        actions: [{ type: 'URL', title: 'View my details', url: `${site}/client/dashboard?tab=waitlist` }],
+      },
+    }),
+  },
+  {
+    key: 'waitlist_umrah_open', audience: 'client', category: 'MARKETING',
+    envVar: 'WHATSAPP_TEMPLATE_WAITLIST_UMRAH_OPEN',
+    vars: ['name', 'offers'],
+    samples: { name: 'Amina', offers: '3 packages within your budget, from $1,450 per adult' },
+    description: 'Umrah has reopened: tells people on the waiting list, with packages for their budget.',
+    usedBy: 'Superadmin → Umrah Waiting List → Umrah has reopened',
+    types: ({ site }) => ({
+      'twilio/call-to-action': {
+        body: 'Assalamu alaikum {{1}}, good news: Umrah is open again. You asked us to tell you, and we have {{2}}. Open your dashboard to see them and book. Reply STOP to stop offers',
+        actions: [{ type: 'URL', title: 'See my packages', url: `${site}/client/dashboard?tab=waitlist` }],
+      },
+    }),
+  },
+
   // ── Client marketing (image cards) ──────────────────────────────────────────
   {
     key: 'promo_new_package', audience: 'client', category: 'MARKETING',

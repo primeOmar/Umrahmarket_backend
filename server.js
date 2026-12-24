@@ -25,6 +25,7 @@ import depositPlansRoutes, { depositPlansAdminRouter, depositPlanMpesaCallback }
 import faqsRoutes, { faqsAdminRouter } from './routes/faqs.routes.js';
 import customRequestsAdminRoutes from './routes/customRequestsAdmin.routes.js';
 import passportReviewRoutes from './routes/passportReview.routes.js';
+import waitlistRoutes, { waitlistAdminRouter } from './routes/umrahWaitlist.routes.js';
 import notificationsRoutes from './routes/notifications.routes.js';
 import { startDepositPlansJob } from './jobs/depositPlans.job.js';
 import accountingRoutes from './routes/agent_accounting_route.js';
@@ -261,6 +262,7 @@ app.use('/api/payments/paystack', paystackRoutes);
 app.use('/api/payments/safaricom', safaricomRoutes);
 app.use('/api/bookings', bookingsRouter);
 app.use('/api/passport', passportRoutes);
+app.use('/api/waitlist', waitlistRoutes);
 app.use('/api/onboarding', onboardingRoutes);
 app.use('/api/agent-documents', agentDocumentsRoutes);
 app.use('/api/agent-payout-details', agentPayoutDetailsRoutes);
@@ -279,6 +281,7 @@ app.use('/api/superadmin/payout-details', authenticateSuperadmin, payoutDetailsA
 app.use('/api/superadmin/deposit-plans', authenticateSuperadmin, depositPlansAdminRouter);
 app.use('/api/superadmin/faqs', authenticateSuperadmin, faqsAdminRouter);
 app.use('/api/superadmin/passports', authenticateSuperadmin, passportReviewRoutes);
+app.use('/api/superadmin/waitlist', authenticateSuperadmin, waitlistAdminRouter);
 app.use('/api/superadmin/custom-requests', authenticateSuperadmin, customRequestsAdminRoutes);
 app.use('/api/notifications', notificationsRoutes);
 app.use('/api/superadmin', superadminRoutes);

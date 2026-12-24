@@ -58,6 +58,7 @@ export function createFakeSupabase() {
         case 'gte': return v != null && v >= val;
         case 'lte': return v != null && v <= val;
         case 'lt':  return v != null && v < val;
+        case 'ilike': return new RegExp(`^${String(val).replace(/\\([%_\\])/g, '$1').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i').test(String(v ?? '')); // exact, any case
         case 'isnull': return v === null || v === undefined;
         case 'notnull': return v !== null && v !== undefined;
         default: throw new Error(`fakeSupabase: unsupported filter ${op}`);
@@ -86,6 +87,7 @@ export function createFakeSupabase() {
     // tests that depend on or() semantics must seed rows accordingly.
     or(expr) { this.orFilters = [...(this.orFilters || []), expr]; return this; }
     eq(col, val)  { this.filters.push({ op: 'eq', col, val }); return this; }
+    ilike(col, val) { this.filters.push({ op: 'ilike', col, val }); return this; }
     neq(col, val) { this.filters.push({ op: 'neq', col, val }); return this; }
     in(col, val)  { this.filters.push({ op: 'in', col, val }); return this; }
     gte(col, val) { this.filters.push({ op: 'gte', col, val }); return this; }

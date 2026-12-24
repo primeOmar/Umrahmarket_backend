@@ -2,7 +2,8 @@
  * Account deletion, asked for by the account holder (app stores require it).
  *
  * What goes:   name, phone and email on the profile; saved packages; passport
- *              checks, passport scans and face photos; next of kin; open
+ *              checks, passport scans and face photos; the Umrah waiting list
+ *              entry; next of kin; open
  *              custom requests (closed). The sign-in is blocked for good and
  *              its email freed, so the person can register again later.
  * What stays:  bookings, payments and their chat (financial records the
@@ -117,6 +118,9 @@ export async function deleteAccount({ userId, role }) {
   await check(supabaseAdmin.from('favourites').delete().eq('user_id', userId), 'favourites');
   await check(supabaseAdmin.from('next_of_kin').delete().eq('user_id', userId), 'next of kin');
   await check(supabaseAdmin.from('passport_verifications').delete().eq('user_id', userId), 'passport checks');
+  // Waiting list; its saved passports go with it. No table yet: nothing to delete.
+  const list = await supabaseAdmin.from('umrah_waitlist').delete().eq('user_id', userId);
+  if (!['42P01', 'PGRST205'].includes(list.error?.code)) await check(list, 'waiting list');
   await check(supabaseAdmin.from('device_tokens').delete().eq('user_id', userId), 'phones for notifications');
 
   let files = 0;

@@ -29,6 +29,8 @@ import {
   saveFacePhoto,
   getMyPassports,
   getMyPassportImage,
+  getSavedPassports,
+  useSavedPassport,
 } from '../controllers/passport.controller.js';
 import { param } from 'express-validator';
 
@@ -137,6 +139,17 @@ router.post(
   body('travelerIndex').optional({ values: 'falsy' }).isInt({ min: 0, max: 29 }).withMessage('travelerIndex must be between 0 and 29'),
   handleValidationErrors,
   saveFacePhoto,
+);
+
+// ── Passports saved on the Umrah waiting list ───────────────────────────────
+router.get('/saved', requireAuth, query('packageId').trim().notEmpty().withMessage('packageId is required'), handleValidationErrors, getSavedPassports);
+router.post(
+  '/use-saved',
+  requireAuth,
+  body('packageId').trim().notEmpty().withMessage('packageId is required'),
+  body('savedId').isString().matches(/^[0-9A-Za-z-]{1,64}$/).withMessage('savedId is required'),
+  handleValidationErrors,
+  useSavedPassport,
 );
 
 // ── GET /api/passport/mine ────────────────────────────────────────────────────

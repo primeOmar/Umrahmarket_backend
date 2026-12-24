@@ -45,6 +45,11 @@ export const spies = {
   emails: [],          // sendBrandedEmail calls
   emailError: null,    // set to an Error to make sendBrandedEmail fail
   receiptResult: { success: true },
+  ocr: null,            // what extractPassport returns
+  stored: null,         // what uploadPassportBuffer returns
+  deletedPassports: [],
+  verifyEmails: [],     // sendVerificationEmail calls
+  authCalls: [],        // Supabase admin account calls: [name, args]
 };
 
 export const fx = { midRate: 130 };
@@ -189,12 +194,25 @@ export function resetAll() {
   spies.savingsNotified.length = 0;
   spies.emails.length = 0;
   spies.emailError = null;
+  spies.ocr = null;
+  spies.stored = null;
+  spies.deletedPassports.length = 0;
+  spies.verifyEmails.length = 0;
+  spies.authCalls.length = 0;
   spies.receiptResult = { success: true };
   fx.midRate = 130;
 }
 
 // ── Module mocks ─────────────────────────────────────────────────────────────
 const noopLogger = { info() {}, warn() {}, error() {}, debug() {}, http() {} };
+
+let accounts = 0;
+db.client.auth ??= {};
+db.client.auth.admin ??= {
+  createUser: async (a) => { spies.authCalls.push(['create', a]); return { data: { user: { id: `new-user-${++accounts}`, email: a.email } }, error: null }; },
+  updateUserById: async (id, a) => { spies.authCalls.push(['update', { id, ...a }]); return { data: {}, error: null }; },
+  deleteUser: async (id) => { spies.authCalls.push(['delete', { id }]); return { data: {}, error: null }; },
+};
 
 mock.module('axios', { defaultExport: fakeAxios });
 mock.module(APP('config/supabase.js'), {
@@ -249,10 +267,12 @@ mock.module(APP('services/Mpesaservice.js'), {
     getAccessToken: async () => 'fake',
   },
 });
-mock.module(APP('lib/passportOcr.js'), { namedExports: { extractPassport: async () => ({}), compareWithInput: () => ({}) } });
+mock.module(APP('lib/passportOcr.js'), { namedExports: { extractPassport: async () => spies.ocr ?? {}, compareWithInput: () => ({}) } });
 mock.module(APP('middleware/uploads/PassportUpload.js'), {
   namedExports: {
-    uploadPassportBuffer: async () => ({}),
+    uploadPassportBuffer: async () => spies.stored ?? {}, uploadFacePhotoBuffer: async () => ({}),
+    deletePassportKeys: async (keys) => { spies.deletedPassports.push(...keys); },
+    parsePassportImage: (_req, _res, next) => next(), validatePassportFile: (_req, _res, next) => next(),
     getPassportSignedUrl: async (key, expiresIn = 300) => `https://signed.test.invalid/${key}?expires=${expiresIn}`,
   },
 });
@@ -275,6 +295,7 @@ mock.module(APP('routes/whatsappRoutes.js'), { defaultExport: express.Router() }
 mock.module(APP('services/email.service.js'), {
   namedExports: {
     sendBroadcastEmail: async () => ({}), sendPasswordResetEmail: async () => ({}),
+    sendVerificationEmail: async (mail) => { spies.verifyEmails.push(mail); return {}; },
     sendAgentBookingNotificationEmail: async () => ({}),
     sendCustomRequestReplyEmail: async () => ({}),
     sendBrandedEmail: async (mail) => { if (spies.emailError) throw spies.emailError; spies.emails.push(mail); return {}; },
@@ -285,6 +306,7 @@ mock.module(APP('middleware/auth.middleware.js'), {
   namedExports: {
     requireAuth: (req, _res, next) => next(), verifyToken: (req, _res, next) => next(),
     requireUserType: () => (req, _res, next) => next(),
+    generateAccessToken: (id) => `access-${id}`, generateRefreshToken: (id) => `refresh-${id}`,
   },
 });
 
@@ -297,6 +319,8 @@ export function makeRes() {
     body: undefined,
     status(code) { this.statusCode = code; return this; },
     json(body) { this.body = body; return this; },
+    cookies: {},
+    cookie(k, v) { this.cookies[k] = v; return this; },
     headers: {},
     setHeader(k, v) { this.headers[String(k).toLowerCase()] = v; return this; },
     set(k, v) { return this.setHeader(k, v); },
