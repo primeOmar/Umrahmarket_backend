@@ -471,7 +471,7 @@ export const updatePackage = async (req, res) => {
 
   const { data: existing, error: fetchErr } = await supabase
     .from('packages')
-    .select('id, created_by, image_urls')
+    .select('id, created_by, image_urls, status')
     .eq('id', id)
     .single();
 
@@ -480,6 +480,10 @@ export const updatePackage = async (req, res) => {
   }
   if (existing.created_by !== userId) {
     return res.status(403).json({ success: false, message: 'You do not have permission to edit this package.' });
+  }
+  // 'Approved' = private custom-offer package: its price was agreed with a client.
+  if (existing.status === 'Approved') {
+    return res.status(409).json({ success: false, message: 'This package belongs to a custom offer. Change it from the custom request.' });
   }
 
   const parseArray = (field) => {

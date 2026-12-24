@@ -20,6 +20,7 @@ import { sendBrandedEmail, escapeEmailHtml as esc } from './email.service.js';
 import { notifyAdmins } from './whatsappNotify.js';
 import { loadOpenRequests } from './customRequestLifecycle.service.js';
 import { CUSTOM_REQUEST_TEMPLATES } from './whatsappAutoNotify.service.js';
+import { resolveTemplateSid } from './whatsappTemplateSids.js';
 
 const SITE = () => (process.env.FRONTEND_URL || process.env.APP_URL || 'https://www.umrahmarket.net').replace(/\/+$/, '');
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -175,6 +176,64 @@ async function requestMessagesFor(agentIds, since) {
   return out;
 }
 
+/**
+ * WhatsApps telling these clients about an agent's reply, newest first, or
+ * null if the log could not be read. The message carries the request
+ * reference ({{1}}) and starts with the agent's name ({{2}}): see
+ * inquiries.controller → notifyClientOfReply.
+ */
+async function replyMessagesFor(clientIds, since) {
+  const out = [];
+  for (let i = 0; i < clientIds.length; i += 150) {
+    for (let from = 0; ; from += 1000) {
+      const { data, error } = await supabaseAdmin.from('whatsapp_messages')
+        .select('recipient_profile_id, variables, status, created_at, error_message')
+        .eq('template_name', 'custom_request_reply')
+        .in('recipient_profile_id', clientIds.slice(i, i + 150))
+        .gte('created_at', since)
+        .order('created_at', { ascending: false }).range(from, from + 999);
+      if (error) { logger.warn('[custom-request-admin] client whatsapp lookup failed', { error: error.message }); return null; }
+      out.push(...(data || []));
+      if (!data || data.length < 1000) break;
+    }
+  }
+  return out;
+}
+
+/** Map<recipientId, client_viewed_at>, or null if views are not recorded yet (SQL not run). */
+async function clientViewsFor(recipientIds) {
+  const out = new Map();
+  for (let i = 0; i < recipientIds.length; i += 150) {
+    const { data, error } = await supabaseAdmin.from('custom_request_recipients')
+      .select('id, client_viewed_at').in('id', recipientIds.slice(i, i + 150));
+    if (error) { logger.warn('[custom-request-admin] offer views lookup failed', { error: error.message }); return null; }
+    for (const r of data || []) out.set(r.id, r.client_viewed_at || null);
+  }
+  return out;
+}
+
+// Did the client see this version of the offer?
+//   viewed | earlier (only the version before the agent's last update) | not_viewed | unknown
+function offerView(x, views) {
+  const at = views?.get(x.id) || null;
+  if (x.client_decision) return { state: 'viewed', at: at || x.decided_at || null };
+  if (!views) return { state: 'unknown', at: null };
+  if (!at) return { state: 'not_viewed', at: null };
+  return { state: Date.parse(at) >= Date.parse(x.responded_at) ? 'viewed' : 'earlier', at };
+}
+
+// The WhatsApp sent to the client about this agent's reply, or why there is none.
+function replyWhatsApp(x, { ref, clientId, phone, agentName, messages }) {
+  if (!clientId) return { status: 'none', reason: 'guest' };
+  if (!messages) return { status: 'none', reason: 'unknown' };
+  const start = `${agentName} ${x.status === 'declined' ? 'declined this request' : 'sent an offer'}`;
+  const sent = messages.filter((m) => m.recipient_profile_id === clientId
+    && m.variables?.[1] === ref && String(m.variables?.[2] || '').startsWith(start));
+  if (sent.length) return { status: sent[0].status, sentAt: sent[0].created_at, error: sent[0].error_message || null, count: sent.length };
+  if (!phone) return { status: 'none', reason: 'no_phone' };
+  return { status: 'none', reason: resolveTemplateSid('TWILIO_TEMPLATE_CUSTOM_REQUEST_REPLY_SID') ? 'not_sent' : 'template' };
+}
+
 // Signed-in client → profile. Older guest requests → the email/WhatsApp they gave.
 function clientContact(profile, reqRow) {
   if (profile) return { name: personName(profile), email: profile.email || null, phone: profile.phone || null, guest: false };
@@ -250,7 +309,7 @@ export async function listCustomRequestsForAdmin({ status = 'open', limit = 100 
   if (!rows.length) return { counts, data: [] };
 
   const rcps = await recipientsFor(rows.map((r) => r.id),
-    'id, request_id, agent_id, status, message, price, package_id, offer, client_decision, responded_at, viewed_at, created_at');
+    'id, request_id, agent_id, status, message, price, package_id, offer, client_decision, decided_at, responded_at, viewed_at, created_at');
 
   const agentIds = [...new Set(rcps.map((r) => r.agent_id).filter(Boolean))];
   const clientIds = [...new Set(rows.map((r) => r.client_id).filter(Boolean))];
@@ -259,7 +318,16 @@ export async function listCustomRequestsForAdmin({ status = 'open', limit = 100 
 
   // Which request each WhatsApp belongs to: the agent's newest request sent before it.
   const oldest = rows.reduce((m, r) => (r.created_at < m ? r.created_at : m), rows[0].created_at);
-  const msgs = await requestMessagesFor(agentIds, new Date(Date.parse(oldest) - 60_000).toISOString());
+  const since = new Date(Date.parse(oldest) - 60_000).toISOString();
+  const replied = rcps.filter((x) => x.status === 'responded' || x.status === 'declined');
+  const packageIds = [...new Set(replied.map((x) => x.package_id).filter(Boolean))];
+  const [msgs, replyMsgs, views, { data: packages }] = await Promise.all([
+    requestMessagesFor(agentIds, since),
+    replyMessagesFor(clientIds, since),
+    clientViewsFor(replied.filter((x) => x.status === 'responded').map((x) => x.id)),
+    packageIds.length ? supabaseAdmin.from('packages').select('id, name').in('id', packageIds) : { data: [] },
+  ]);
+  const packageName = new Map((packages || []).map((p) => [p.id, p.name]));
   const reqCreated = new Map(rows.map((r) => [r.id, Date.parse(r.created_at) || 0]));
   const byAgent = new Map();
   for (const x of rcps) {
@@ -332,8 +400,12 @@ export async function listCustomRequestsForAdmin({ status = 'open', limit = 100 
               message: x.message || null,
               price: x.price ?? null,
               packageId: x.package_id || null,
+              packageName: packageName.get(x.package_id) || null,
               offer: x.offer || null,
               clientDecision: x.client_decision || null,
+              decidedAt: x.decided_at || null,
+              clientView: x.status === 'responded' ? offerView(x, views) : null,
+              clientWhatsapp: replyWhatsApp(x, { ref: refCode(r.id), clientId: r.client_id, phone: c?.phone, agentName: agentLabel(a), messages: replyMsgs }),
               respondedAt: x.responded_at || null,
             };
           }),

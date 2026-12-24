@@ -8,6 +8,7 @@
  * R2 object keys, not public URLs, so it needs the same signed-URL dance
  * document.routes.js does for GET /api/documents.
  * */
+import { isPrivatePackage } from '../services/customOfferPackage.service.js';
 import { maskContactDeep, maskContactText } from '../services/contactRedaction.service.js';
 import { publicLink } from '../utils/publicLinks.js';
 import express from 'express';
@@ -107,12 +108,12 @@ router.get('/', async (req, res) => {
     if (agentIds.length > 0) {
       const { data: pkgRows, error: pkgErr } = await supabase
         .from('packages')
-        .select('created_by')
+        .select('created_by, status')
         .in('created_by', agentIds)
         .or(notExpiredFilter());
 
       if (pkgErr) throw pkgErr;
-      countMap = pkgRows.reduce((acc, p) => {
+      countMap = pkgRows.filter((p) => !isPrivatePackage(p)).reduce((acc, p) => {
         acc[p.created_by] = (acc[p.created_by] || 0) + 1;
         return acc;
       }, {});
@@ -159,7 +160,7 @@ router.get('/:id', async (req, res) => {
       return res.status(404).json({ success: false, message: 'Agent not found' });
     }
 
-    const { data: packages, error: pkgErr } = await supabase
+    const { data: allPackages, error: pkgErr } = await supabase
       .from('packages')
       .select('id, name, price, original_price, discount, duration, image_urls, status, location')
       .eq('created_by', id)
@@ -167,6 +168,7 @@ router.get('/:id', async (req, res) => {
       .order('created_at', { ascending: false });
 
     if (pkgErr) throw pkgErr;
+    const packages = (allPackages ?? []).filter((p) => !isPrivatePackage(p)); // custom offers are private
 
     const officePhotos = await getOfficePhotoUrls(id);
 

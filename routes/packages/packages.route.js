@@ -5,7 +5,7 @@ import { createPackage, updatePackage, deletePackage } from '../../controllers/p
 import { createPackageBatch, confirmBatchPricing } from '../../controllers/packages/batchpackages.controller.js';
 import { getItinerary, saveItinerary } from '../../controllers/packages/itinerary.controller.js';
 import { getMySuspensions, acknowledgeSuspensions, reportChangesMade } from '../../controllers/packages/suspension.controller.js';
-import { verifyToken } from '../../middleware/auth.middleware.js';
+import { verifyToken, extractUser } from '../../middleware/auth.middleware.js';
 import { validatePackage } from '../../middleware/uploads/validatePackage.js';
 // GATE REMOVED: requireApprovedAgent no longer wired into the pipelines
 // below — agents can post/edit packages before document approval.
@@ -55,14 +55,10 @@ router.post('/suspensions/seen', verifyToken, acknowledgeSuspensions);
 router.post('/:id/suspension/changes-made', verifyToken, reportChangesMade);
 
 // GET /api/packages/:id — single package fetch, incl. price_tiers.
-// No verifyToken here: Active packages must stay reachable by guests. This
-// means a logged-in agent viewing their own Draft/Inactive package via this
-// fallback route currently gets the same 404 an anonymous visitor would —
-// req.user is never populated without auth middleware. Wire in an
-// optional-auth middleware here (one that decodes a token if present but
-// doesn't reject its absence) if agents need to preview their own
-// unpublished packages through this endpoint.
-router.get('/:id', getPackageById);
+// extractUser never blocks: guests still reach Active packages, while an agent
+// can preview their own unpublished ones and a client can open the private
+// package made for their custom offer.
+router.get('/:id', extractUser, getPackageById);
 
 // PUT /api/packages/:id — agent edits their own package (all fields + images)
 // Same pipeline as create (approved-agent gate removed): auth → parse

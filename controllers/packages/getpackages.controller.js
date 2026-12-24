@@ -2,6 +2,7 @@ import { supabaseAdmin as supabase } from '../../config/supabase.js';
 import { handleDatabaseError } from './createpackages.controller.js';
 import { activationDateFor } from '../../utils/packageActivation.js';
 import { notExpiredFilter, isPackageExpired, withExpiry } from '../../utils/packageExpiry.js';
+import { canOpenPrivatePackage, isPrivatePackage } from '../../services/customOfferPackage.service.js';
 import { publicPackage } from '../../services/contactRedaction.service.js';
 
 // Shown to the agent on their own packages (reason + whether they've seen it).
@@ -109,10 +110,17 @@ export const getPackageById = async (req, res) => {
       const requester = req.user; // present only if verifyToken ran and a valid token was sent
       const isOwner =
         requester &&
+        requester.role === 'agent' &&
         requester.agentName   === data.agent_name &&
         requester.agentNumber === data.agent_number;
 
-      if (!isOwner) {
+      // A custom offer's private package opens only for its agent and its client.
+      const allowed = isOwner || (isPrivatePackage(data) && !isPackageExpired(data) && await canOpenPrivatePackage(data, requester));
+      if (!allowed) {
+        // An expired login: say so, so the site refreshes it and asks again.
+        if (isPrivatePackage(data) && !requester && (req.cookies?.access_token || req.headers?.authorization)) {
+          return res.status(401).json({ success: false, error: 'Access token expired', code: 'TOKEN_EXPIRED' });
+        }
         return res.status(404).json({ success: false, message: 'Package not found.' });
       }
     }
@@ -164,7 +172,8 @@ export const getAgentPackages = async (req, res) => {
       throw error;
     }
 
-    const packages =     (data ?? []).map((p) => ({ ...withExpiry(p), activates_at: activationDateFor(p.available_from) }));
+    // Private custom-offer packages are managed from the request, not here.
+    const packages =     (data ?? []).filter((p) => !isPrivatePackage(p)).map((p) => ({ ...withExpiry(p), activates_at: activationDateFor(p.available_from) }));
 
     return res.status(200).json({
       success:  true,

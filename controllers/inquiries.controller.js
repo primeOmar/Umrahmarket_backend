@@ -10,6 +10,8 @@ import { sendWhatsAppTemplate } from '../services/whatsappService.js';
 import { sendCustomRequestReplyEmail } from '../services/email.service.js';
 import { maskContactDeep, maskContactText } from '../services/contactRedaction.service.js';
 import { notify } from '../services/push.service.js';
+import { OfferError, dropPrivatePackage, isPrivatePackage, resolveOfferPackage } from '../services/customOfferPackage.service.js';
+import { resolvePriceTiers } from '../services/pricing.service.js';
 import { addRecipients, closeBookedRequests, inChunks, loadOpenRequests } from '../services/customRequestLifecycle.service.js';
 
 const notifyAgentsOfRequest = (agents) => notify(agents.map((a) => a.id), {
@@ -146,6 +148,8 @@ function sanitizeOffer(raw) {
   for (const k of ['adult_price', 'child_price', 'infant_price']) {
     const p = money(raw[k]);
     if (p) o[k] = p;
+    // A child or infant can travel free; blank means automatic.
+    else if (k !== 'adult_price' && raw[k] != null && raw[k] !== '' && Number(raw[k]) === 0) o[k] = 0;
   }
   o.currency = 'USD';
   const inc = list(raw.inclusions, 40, 120);
@@ -311,8 +315,22 @@ export const updateRequest = async (req, res) => {
   } catch (e) { return serverError(res, e, 'updateRequest'); }
 };
 
+// The client's page shows every offer in full, so loading it counts as viewing
+// them. Superadmins see this time. Never fails the page (e.g. before
+// sql/2026-12-24_custom_offer_client_viewed.sql has been run).
+async function markOffersViewed(ids, at) {
+  try {
+    await inChunks(ids, async (chunk) => {
+      const { error } = await supabase.from('custom_request_recipients').update({ client_viewed_at: at }).in('id', chunk);
+      if (error) throw error;
+      return [];
+    });
+  } catch (e) { logger.warn('Custom requests: could not record offer views', { error: e?.message }); }
+}
+
 // GET /api/inquiries/mine — client's requests + agent proposals
 export const listMyRequests = async (req, res) => {
+  const openedAt = new Date().toISOString();
   try {
     await loadOpenRequests({ clientId: req.user.id }); // closes it if the client has booked since
     const { data: reqs, error } = await supabase.from('custom_package_requests')
@@ -333,6 +351,20 @@ export const listMyRequests = async (req, res) => {
       : { data: [] };
     const profMap = new Map((profs ?? []).map((p) => [p.id, p]));
 
+    // A linked package is booked at its current price, so show that one.
+    const linkedIds = [...new Set(responded.filter((r) => r.package_id && !r.offer?.private_package).map((r) => r.package_id))];
+    const { data: linked } = linkedIds.length
+      ? await supabase.from('packages').select('id, price, price_tiers, status').in('id', linkedIds)
+      : { data: [] };
+    const linkedPrices = new Map((linked ?? []).filter((p) => !isPrivatePackage(p)).map((p) => [p.id, resolvePriceTiers(p)]));
+    for (const r of responded) {
+      const t = r.offer?.private_package ? null : linkedPrices.get(r.package_id);
+      if (!(t?.adult > 0)) continue;
+      r.price = t.adult;
+      r.offer = { ...(r.offer ?? {}), adult_price: t.adult, child_price: t.child, infant_price: t.infant };
+    }
+
+    void markOffersViewed(responded.filter((r) => !r.client_decision).map((r) => r.id), openedAt);
     return res.json({
       success: true,
       requests: reqs.map((r) => {
@@ -466,7 +498,8 @@ export const listIncoming = async (req, res) => {
       requests: inbox.map(({ rcp: r, request: q }) => ({
         recipient_id: r.id, ref: refCode(r.request_id), audience: q.audience, details: q.details,
         request_status: q.status, my_status: r.status, my_message: r.message, my_price: r.price,
-        my_package_id: r.package_id, my_offer: r.offer ?? null, client_decision: r.client_decision ?? null,
+        // A private package is not in the agent's list: show the one it was made from.
+        my_package_id: r.offer?.private_package ? (r.offer.source_package_id ?? null) : r.package_id, my_offer: r.offer ?? null, client_decision: r.client_decision ?? null,
         received_at: r.created_at, responded_at: r.responded_at,
         edited_at: q.status === 'open' ? editedAt(q) : null,
       })),
@@ -492,7 +525,11 @@ export const markViewed = async (req, res) => {
   } catch (e) { return serverError(res, e, 'markViewed'); }
 };
 
-// POST /api/inquiries/agent/:recipientId/respond { decline?, message, price?, package_id? }
+// POST /api/inquiries/agent/:recipientId/respond
+//   { decline?, message, offer?, price?, package_id?, make_public? }
+// package_id alone: the client pays that package's price. With a lower
+// offer.adult_price: only this client gets that price (see customOfferPackage).
+// make_public: also list a custom package for everyone.
 export const respond = async (req, res) => {
   const agentId = req.user.id;
   const decline = req.body?.decline === true;
@@ -500,9 +537,10 @@ export const respond = async (req, res) => {
   const price = Number(req.body?.price);
   const offer = decline ? null : sanitizeOffer(req.body?.offer);
   const offerHasContent = !!offer && Object.keys(offer).some((k) => k !== 'currency');
-  if (!decline && !message && !offerHasContent) return fail(res, 'Add offer details or a short message.');
+  const packageId = !decline && typeof req.body?.package_id === 'string' && req.body.package_id ? req.body.package_id : null;
+  const makePublic = !decline && !packageId && req.body?.make_public === true;
+  if (!decline && !message && !offerHasContent && !packageId) return fail(res, 'Add offer details or a short message.');
   if (!decline && req.body?.price != null && req.body.price !== '' && !(price > 0 && price < 1e9)) return fail(res, 'Invalid price.');
-  const headline = !decline ? (offer?.adult_price ?? (price > 0 ? price : null)) : null;
 
   try {
     const { data: rcp, error } = await supabase.from('custom_request_recipients')
@@ -517,22 +555,25 @@ export const respond = async (req, res) => {
       return fail(res, 'This request is no longer open. The pilgrim accepted an offer or booked a package.', 409);
     }
 
-    let package_id = null;
-    if (!decline && typeof req.body?.package_id === 'string' && req.body.package_id) {
-      const { data: pkg } = await supabase.from('packages').select('id')
-        .eq('id', req.body.package_id).eq('created_by', agentId).maybeSingle();
-      package_id = pkg?.id ?? null;
-    }
+    const resolved = decline ? { offer: null, package_id: null, linked_id: null } : await resolveOfferPackage({
+      rcpId: rcp.id, ref: refCode(rcp.request_id), agent: req.user, hasClient: !!reqRow.client_id,
+      offer: offerHasContent ? offer : null, price: price > 0 ? price : null, packageId, makePublic,
+    });
+    if (decline) await dropPrivatePackage(rcp.id);
+    const headline = resolved.offer?.adult_price ?? null;
 
     const { error: upErr } = await supabase.from('custom_request_recipients').update({
       status: decline ? 'declined' : 'responded',
       message: decline ? null : (message || null),
       price: headline,
-      offer: offerHasContent ? offer : null,
-      package_id,
+      offer: resolved.offer,
+      package_id: resolved.package_id,
       responded_at: new Date().toISOString(),
     }).eq('id', rcp.id);
-    if (upErr) throw upErr;
+    if (upErr) {
+      if (resolved.created_id) await supabase.from('packages').delete().eq('id', resolved.created_id);
+      throw upErr;
+    }
 
     const { data: agent } = await supabase.from('profiles')
       .select('company_name, first_name, last_name').eq('id', agentId).maybeSingle();
@@ -549,7 +590,7 @@ export const respond = async (req, res) => {
         agentName,
         decline,
         message,
-        price: !decline && price > 0 ? price : null,
+        price: headline,
       }).catch((e) => logger.error('Guest reply notification failed', { error: e?.message, requestId: rcp.request_id }));
     }
     if (reqRow.client_id && !decline) {
@@ -572,8 +613,16 @@ export const respond = async (req, res) => {
       }).catch((e) => logger.error('Client reply notification failed', { error: e?.message, requestId: rcp.request_id }));
     }
 
-    return res.json({ success: true });
-  } catch (e) { return serverError(res, e, 'respond'); }
+    return res.json({
+      success: true,
+      package_id: resolved.linked_id,
+      bookable: !!resolved.package_id,
+      made_public: !!resolved.created_id,
+    });
+  } catch (e) {
+    if (e instanceof OfferError) return fail(res, e.message, e.status);
+    return serverError(res, e, 'respond');
+  }
 };
 
 // Pushes an agent's reply to a guest requester, who has no dashboard to

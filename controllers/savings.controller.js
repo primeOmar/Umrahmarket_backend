@@ -55,6 +55,7 @@ import {
   parseDateOnly,
   addMonthsUTC,
 } from '../services/savings.service.js';
+import { isPrivatePackage } from '../services/customOfferPackage.service.js';
 
 const MPESA_PHONE_RE = /^254[17]\d{8}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -914,7 +915,7 @@ export const listPackages = async (req, res) => {
     const country = deriveClientCountry(req.user.phone);
     const list = [];
     for (const pkg of pkgs || []) {
-      if (isPackageExpired(pkg)) continue;
+      if (isPackageExpired(pkg) || isPrivatePackage(pkg)) continue;
       let calc;
       try {
         calc = computeBookingAmount(pkg, { adult: 1 }, country);

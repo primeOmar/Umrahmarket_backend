@@ -21,7 +21,8 @@ import { notifyProfile } from './whatsappNotify.js';
 export const SUSPENDED = 'Suspended';
 export const REASON_MIN = 10;
 export const REASON_MAX = 1000;
-const RESTORABLE = ['Active', 'Scheduled', 'Draft', 'Inactive'];
+// 'Approved' = private custom-offer package: lifting must not make it public.
+const RESTORABLE = ['Active', 'Scheduled', 'Draft', 'Inactive', 'Approved'];
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SUSPENSION_FIELDS = 'id, name, status, created_by, agent_name, suspension_reason, suspended_at, suspended_by, suspended_prev_status, suspension_seen_at, suspension_changes_at';
 
