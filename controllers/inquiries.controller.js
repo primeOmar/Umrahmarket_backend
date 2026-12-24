@@ -10,6 +10,7 @@ import { sendWhatsAppTemplate } from '../services/whatsappService.js';
 import { sendCustomRequestReplyEmail } from '../services/email.service.js';
 import { maskContactDeep, maskContactText } from '../services/contactRedaction.service.js';
 import { notify } from '../services/push.service.js';
+import { notifyClientOfOffer } from '../services/customOfferNotify.service.js';
 import { OfferError, dropPrivatePackage, isPrivatePackage, resolveOfferPackage } from '../services/customOfferPackage.service.js';
 import { resolvePriceTiers } from '../services/pricing.service.js';
 import { addRecipients, closeBookedRequests, inChunks, loadOpenRequests } from '../services/customRequestLifecycle.service.js';
@@ -117,7 +118,6 @@ const sameDetails = (a, b) => {
 // 2 seconds allow for a database default that stamps both columns on insert.
 const editedAt = (r) => (r.updated_at && Date.parse(r.updated_at) - Date.parse(r.created_at) > 2000 ? r.updated_at : null);
 const refCode = (id) => id.slice(0, 6).toUpperCase();
-const customDashboardUrl = (requestId) => `${FRONTEND_BASE_URL}/client/dashboard?tab=custom${requestId ? `&request=${encodeURIComponent(requestId)}` : ''}`;
 
 const money = (v) => {
   const n = Number(v);
@@ -602,15 +602,7 @@ export const respond = async (req, res) => {
       });
     }
     if (reqRow.client_id) {
-      notifyClientOfReply({
-        requestId: reqRow.id,
-        requestRef: refCode(reqRow.id),
-        clientId: reqRow.client_id,
-        agentName,
-        decline,
-        message,
-        price: headline,
-      }).catch((e) => logger.error('Client reply notification failed', { error: e?.message, requestId: rcp.request_id }));
+      void notifyClientOfOffer(rcp.id); // WhatsApp + email; never throws
     }
 
     return res.json({
@@ -647,33 +639,6 @@ async function notifyGuestOfReply({ ref, whatsapp, email, agentName, decline, me
   if (email) {
     await sendCustomRequestReplyEmail({ to: email, ref, agentName, decline, message, price });
   }
-}
-
-async function notifyClientOfReply({ requestId, requestRef, clientId, agentName, decline, message, price }) {
-  const { data: profile } = await supabase.from('profiles')
-    .select('phone').eq('id', clientId).maybeSingle();
-  const phone = profile?.phone;
-  if (!phone) return;
-
-  const templateSid = resolveTemplateSid('TWILIO_TEMPLATE_CUSTOM_REQUEST_REPLY_SID');
-  if (!templateSid) {
-    logger.warn('Client custom request reply: TWILIO_TEMPLATE_CUSTOM_REQUEST_REPLY_SID not set — WhatsApp notification skipped.');
-    return;
-  }
-
-  const dashboardUrl = customDashboardUrl(requestId);
-  const summary = decline
-    ? `${agentName} declined this request. Open your dashboard to review other agent offers: ${dashboardUrl}`
-    : `${agentName} sent an offer${price ? ` from $${price.toLocaleString('en-US')} per adult` : ''}. Log in to review, accept, upload passports, and pay: ${dashboardUrl}`;
-
-  await sendWhatsAppTemplate({
-    to: phone,
-    templateSid,
-    templateName: 'custom_request_reply',
-    variables: { 1: requestRef, 2: summary },
-    category: 'other',
-    meta: { recipientType: 'client', recipientId: clientId },
-  });
 }
 
 // ── Guest (unauthenticated) ──────────────────────────────────────────────────

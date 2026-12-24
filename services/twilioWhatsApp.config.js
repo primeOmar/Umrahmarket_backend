@@ -65,6 +65,10 @@ export const FATAL_CONFIG_CODES = new Set([20003, 20404, 21606, 21910, 63007, 63
 // Transient errors worth one retry with backoff.
 export const RETRYABLE_CODES = new Set([20429, 63018]);
 
+// WhatsApp will not deliver this template to anyone: every further send of the
+// same Content SID fails too, so another copy or template is used instead.
+export const TEMPLATE_UNUSABLE_CODES = new Set([63027, 63040, 63041, 63042]);
+
 const FRIENDLY = {
   20003: 'Twilio authentication failed — check TWILIO_ACCOUNT_SID / TWILIO_AUTH_TOKEN.',
   20404: 'Template or sender not found in this Twilio account.',
@@ -79,7 +83,11 @@ const FRIENDLY = {
   63016: 'Outside the 24-hour window — only an approved template can be sent.',
   63018: 'WhatsApp rate limit for this sender reached — try again later.',
   63024: 'Invalid message recipient.',
-  63027: 'Template message rejected by WhatsApp (check variables match the approved template).',
+  63027: 'WhatsApp cannot find this template: it was removed, never approved, or is in another language. Check it in Superadmin → WhatsApp templates and create it again.',
+  63028: 'The values sent do not match the variables in the approved template.',
+  63040: 'WhatsApp rejected this template. Change its wording and submit it again.',
+  63041: 'WhatsApp paused this template after negative feedback. Use another template.',
+  63042: 'WhatsApp disabled this template. Create a new one.',
   63049: 'Meta did not deliver this marketing message (recipient marketing limits).',
   63112: 'The WhatsApp Business account is disabled or restricted by Meta.',
 };

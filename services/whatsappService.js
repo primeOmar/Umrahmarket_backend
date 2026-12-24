@@ -23,7 +23,7 @@
 //   TWILIO_STATUS_CALLBACK_URL=https://yourdomain.com/api/whatsapp/status
 //   WHATSAPP_TEMPLATE_BOOKING_CONFIRMED=HXxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 
-import { resolveTemplateSid } from './whatsappTemplateSids.js';
+import { markSidUnusable, resolveTemplateSid } from './whatsappTemplateSids.js';
 import twilio from 'twilio';
 import { supabaseAdmin as supabase } from '../config/supabase.js';
 import logger from '../config/logger.js';
@@ -33,6 +33,7 @@ import {
   friendlyTwilioError,
   FATAL_CONFIG_CODES,
   RETRYABLE_CODES,
+  TEMPLATE_UNUSABLE_CODES,
 } from './twilioWhatsApp.config.js';
 
 const {
@@ -179,6 +180,7 @@ export async function sendWhatsAppTemplate({
 }
 
 async function logAndReturn({ ok, to, templateSid, templateName, variables, category, meta, twilioSid, status, error, errorCode, fatal }) {
+  if (!ok && TEMPLATE_UNUSABLE_CODES.has(Number(errorCode))) markSidUnusable(templateSid);
   const { error: logErr } = await supabase.from('whatsapp_messages').insert({
     twilio_sid: twilioSid || null,
     category,
@@ -263,7 +265,7 @@ export async function handleStatusWebhook(body) {
   const { MessageSid, MessageStatus, ErrorCode, ErrorMessage } = body;
   if (!MessageSid || !MessageStatus) return;
 
-  await supabase
+  const { data: updated } = await supabase
     .from('whatsapp_messages')
     .update({
       status: MessageStatus,
@@ -271,7 +273,13 @@ export async function handleStatusWebhook(body) {
       ...(ErrorCode ? { error_message: friendlyTwilioError(ErrorCode, ErrorMessage) } : {}),
       updated_at: new Date().toISOString(),
     })
-    .eq('twilio_sid', MessageSid);
+    .eq('twilio_sid', MessageSid)
+    .select('template_sid, template_name');
+
+  if (TEMPLATE_UNUSABLE_CODES.has(Number(ErrorCode)) && updated?.[0]) {
+    markSidUnusable(updated[0].template_sid);
+    logger.error('[whatsappService] WhatsApp will not deliver this template', { template: updated[0].template_name, sid: updated[0].template_sid, code: Number(ErrorCode) });
+  }
 }
 
 /**

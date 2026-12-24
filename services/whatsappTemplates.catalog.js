@@ -215,6 +215,21 @@ export const TEMPLATES = [
     }),
   },
 
+  {
+    key: 'client_custom_offer', audience: 'client', category: 'UTILITY',
+    envVar: 'WHATSAPP_TEMPLATE_CLIENT_CUSTOM_OFFER',
+    vars: ['name', 'reference', 'agent', 'offer', 'request_path'],
+    samples: { name: 'Amina', reference: 'A1B2C3', agent: 'Al Noor Travel', offer: '10 Days Umrah, $1,850 per adult', request_path: 'client/dashboard?tab=custom&request=a1b2c3' },
+    description: 'An agent sent or updated an offer on the pilgrim\'s custom request, with a button that opens it. Replaces custom_request_reply for offers once live.',
+    usedBy: 'services/customOfferNotify.service.js (automatic) and Superadmin → Custom Requests → Send to client again',
+    types: ({ site }) => ({
+      'twilio/call-to-action': {
+        body: 'Assalamu alaikum {{1}}, there is a new offer on your custom Umrah request #{{2}}.\n\nAgent: {{3}}\nOffer: {{4}}\n\nOpen it to see the full package and accept it.',
+        actions: [{ type: 'URL', title: 'View offer', url: `${site}/{{5}}` }],
+      },
+    }),
+  },
+
   // ── Client marketing (image cards) ──────────────────────────────────────────
   {
     key: 'promo_new_package', audience: 'client', category: 'MARKETING',

@@ -20,7 +20,9 @@ import { sendBrandedEmail, escapeEmailHtml as esc } from './email.service.js';
 import { notifyAdmins } from './whatsappNotify.js';
 import { loadOpenRequests } from './customRequestLifecycle.service.js';
 import { CUSTOM_REQUEST_TEMPLATES } from './whatsappAutoNotify.service.js';
-import { resolveTemplateSid } from './whatsappTemplateSids.js';
+import { CLIENT_OFFER_TEMPLATES, isOfferMessage } from './customOfferNotify.service.js';
+import { templateSid } from './whatsappNotify.js';
+import { friendlyTwilioError } from './twilioWhatsApp.config.js';
 
 const SITE = () => (process.env.FRONTEND_URL || process.env.APP_URL || 'https://www.umrahmarket.net').replace(/\/+$/, '');
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -178,17 +180,15 @@ async function requestMessagesFor(agentIds, since) {
 
 /**
  * WhatsApps telling these clients about an agent's reply, newest first, or
- * null if the log could not be read. The message carries the request
- * reference ({{1}}) and starts with the agent's name ({{2}}): see
- * inquiries.controller → notifyClientOfReply.
+ * null if the log could not be read. Matched to an offer by isOfferMessage.
  */
 async function replyMessagesFor(clientIds, since) {
   const out = [];
   for (let i = 0; i < clientIds.length; i += 150) {
     for (let from = 0; ; from += 1000) {
       const { data, error } = await supabaseAdmin.from('whatsapp_messages')
-        .select('recipient_profile_id, variables, status, created_at, error_message')
-        .eq('template_name', 'custom_request_reply')
+        .select('recipient_profile_id, template_name, variables, status, created_at, error_code, error_message')
+        .in('template_name', CLIENT_OFFER_TEMPLATES)
         .in('recipient_profile_id', clientIds.slice(i, i + 150))
         .gte('created_at', since)
         .order('created_at', { ascending: false }).range(from, from + 999);
@@ -212,6 +212,18 @@ async function clientViewsFor(recipientIds) {
   return out;
 }
 
+/** Map<recipientId, { at, error }>, or null if email status is not stored yet (SQL not run). */
+async function clientEmailsFor(recipientIds) {
+  const out = new Map();
+  for (let i = 0; i < recipientIds.length; i += 150) {
+    const { data, error } = await supabaseAdmin.from('custom_request_recipients')
+      .select('id, client_emailed_at, client_email_error').in('id', recipientIds.slice(i, i + 150));
+    if (error) { logger.warn('[custom-request-admin] email status lookup failed', { error: error.message }); return null; }
+    for (const r of data || []) out.set(r.id, { at: r.client_emailed_at || null, error: r.client_email_error || null });
+  }
+  return out;
+}
+
 // Did the client see this version of the offer?
 //   viewed | earlier (only the version before the agent's last update) | not_viewed | unknown
 function offerView(x, views) {
@@ -223,15 +235,16 @@ function offerView(x, views) {
 }
 
 // The WhatsApp sent to the client about this agent's reply, or why there is none.
-function replyWhatsApp(x, { ref, clientId, phone, agentName, messages }) {
+function replyWhatsApp(x, { ref, clientId, phone, optedOut, agentName, messages }) {
   if (!clientId) return { status: 'none', reason: 'guest' };
   if (!messages) return { status: 'none', reason: 'unknown' };
-  const start = `${agentName} ${x.status === 'declined' ? 'declined this request' : 'sent an offer'}`;
+  const declined = x.status === 'declined';
   const sent = messages.filter((m) => m.recipient_profile_id === clientId
-    && m.variables?.[1] === ref && String(m.variables?.[2] || '').startsWith(start));
-  if (sent.length) return { status: sent[0].status, sentAt: sent[0].created_at, error: sent[0].error_message || null, count: sent.length };
+    && isOfferMessage(m, { ref, agentName, declined }));
+  if (sent.length) return { status: sent[0].status, sentAt: sent[0].created_at, error: sent[0].error_code ? friendlyTwilioError(sent[0].error_code, sent[0].error_message) : sent[0].error_message || null, count: sent.length };
   if (!phone) return { status: 'none', reason: 'no_phone' };
-  return { status: 'none', reason: resolveTemplateSid('TWILIO_TEMPLATE_CUSTOM_REQUEST_REPLY_SID') ? 'not_sent' : 'template' };
+  if (optedOut) return { status: 'none', reason: 'opted_out' };
+  return { status: 'none', reason: CLIENT_OFFER_TEMPLATES.some((k) => templateSid(k)) ? 'not_sent' : 'template' };
 }
 
 // Signed-in client → profile. Older guest requests → the email/WhatsApp they gave.
@@ -321,10 +334,12 @@ export async function listCustomRequestsForAdmin({ status = 'open', limit = 100 
   const since = new Date(Date.parse(oldest) - 60_000).toISOString();
   const replied = rcps.filter((x) => x.status === 'responded' || x.status === 'declined');
   const packageIds = [...new Set(replied.map((x) => x.package_id).filter(Boolean))];
-  const [msgs, replyMsgs, views, { data: packages }] = await Promise.all([
+  const offerIds = replied.filter((x) => x.status === 'responded').map((x) => x.id);
+  const [msgs, replyMsgs, views, emails, { data: packages }] = await Promise.all([
     requestMessagesFor(agentIds, since),
     replyMessagesFor(clientIds, since),
-    clientViewsFor(replied.filter((x) => x.status === 'responded').map((x) => x.id)),
+    clientViewsFor(offerIds),
+    clientEmailsFor(offerIds),
     packageIds.length ? supabaseAdmin.from('packages').select('id, name').in('id', packageIds) : { data: [] },
   ]);
   const packageName = new Map((packages || []).map((p) => [p.id, p.name]));
@@ -405,7 +420,10 @@ export async function listCustomRequestsForAdmin({ status = 'open', limit = 100 
               clientDecision: x.client_decision || null,
               decidedAt: x.decided_at || null,
               clientView: x.status === 'responded' ? offerView(x, views) : null,
-              clientWhatsapp: replyWhatsApp(x, { ref: refCode(r.id), clientId: r.client_id, phone: c?.phone, agentName: agentLabel(a), messages: replyMsgs }),
+              clientWhatsapp: replyWhatsApp(x, { ref: refCode(r.id), clientId: r.client_id, phone: c?.phone, optedOut: c?.whatsapp_opt_in === false, agentName: agentLabel(a), messages: replyMsgs }),
+              // null = not recorded (no SQL yet, a guest, or not an offer).
+              clientEmail: x.status === 'responded' && r.client_id && emails
+                ? { ...emails.get(x.id), noEmail: !c?.email } : null,
               respondedAt: x.responded_at || null,
             };
           }),

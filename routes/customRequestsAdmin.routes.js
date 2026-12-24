@@ -2,6 +2,7 @@
 // Base: /api/superadmin/custom-requests (authenticateSuperadmin, mounted in server.js)
 //   GET  /?status=open|accepted|closed|all     requests + client details + agent replies
 //   POST /:id/resend-alert                      email/WhatsApp the superadmins again
+//   POST /:id/offers/:recipientId/notify-client WhatsApp + email the client about an offer again
 //   POST /:id/agents/:recipientId/whatsapp      send the request to one agent on WhatsApp
 // New requests are emailed to superadmins automatically (inquiries.controller → createRequest).
 import express from 'express';
@@ -9,6 +10,7 @@ import { supabaseAdmin } from '../config/supabase.js';
 import {
   CustomRequestAdminError, REQUEST_FILTERS, listCustomRequestsForAdmin, notifySuperadminsNewCustomRequest,
 } from '../services/customRequestAdmin.service.js';
+import { notifyClientOfOffer } from '../services/customOfferNotify.service.js';
 import { sendCustomRequestToAgent, CUSTOM_REQUEST_TEMPLATES } from '../services/whatsappAutoNotify.service.js';
 
 const RESEND_GAP_MS = 6 * 60 * 60 * 1000; // one manual WhatsApp per agent per request every 6 hours
@@ -55,6 +57,32 @@ router.post('/:id/resend-alert', async (req, res) => {
     });
   }
   return res.json({ success: true, message: `Alert sent to ${r.sent} email address${r.sent === 1 ? '' : 'es'}.` });
+});
+
+const NOT_SENT = {
+  template: 'the WhatsApp template is not live', no_phone: 'the client has no phone number', opted_out: 'the client turned off WhatsApp messages',
+  no_email: 'the client has no email address',
+};
+router.post('/:id/offers/:recipientId/notify-client', async (req, res) => {
+  const { id, recipientId } = req.params;
+  if (!ID_RE.test(String(id)) || !ID_RE.test(String(recipientId))) return res.status(400).json({ success: false, message: 'Invalid id' });
+  try {
+    const { data: rcp } = await supabaseAdmin.from('custom_request_recipients')
+      .select('id, status').eq('id', recipientId).eq('request_id', id).maybeSingle();
+    if (rcp?.status !== 'responded') return res.status(404).json({ success: false, message: 'Offer not found.' });
+    const { found, whatsapp, email } = await notifyClientOfOffer(rcp.id);
+    if (!found) return res.status(409).json({ success: false, message: 'This request was sent by a guest without an account.' });
+    const why = (r) => NOT_SENT[r.reason] || r.error || 'see the server logs';
+    const message = [
+      whatsapp.ok ? 'WhatsApp sent.' : `WhatsApp not sent: ${why(whatsapp)}.`,
+      email.ok ? 'Email sent.' : `Email not sent: ${why(email)}.`,
+    ].join(' ');
+    const ok = whatsapp.ok || email.ok;
+    await audit(req, 'custom_request_notify_client', `${id}:${recipientId}`, ok ? 'success' : 'failed', ok ? '' : message);
+    return res.status(ok ? 200 : 502).json({ success: ok, message, whatsapp: whatsapp.ok, email: email.ok });
+  } catch {
+    return res.status(500).json({ success: false, message: 'The client could not be notified.' });
+  }
 });
 
 router.post('/:id/agents/:recipientId/whatsapp', async (req, res) => {

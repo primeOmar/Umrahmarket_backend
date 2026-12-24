@@ -22,9 +22,18 @@ const byEnv = (envVar) => TEMPLATES.find((t) => t.envVar === envVar) || null;
 let rows = new Map();
 let tableMissingLogged = false;
 
+// Content SIDs WhatsApp refused as missing, paused or rejected. Skipped for a
+// while, so an old SID left on Render gives way to the approved dashboard copy.
+const UNUSABLE_MS = 6 * 60 * 60 * 1000;
+const unusable = new Map(); // sid → until
+export function markSidUnusable(sid) {
+  if (SID_RE.test(String(sid || ''))) unusable.set(sid, Date.now() + UNUSABLE_MS);
+}
+const usable = (sid) => SID_RE.test(String(sid || '')) && !((unusable.get(sid) || 0) > Date.now());
+
 const envSid = (envVar) => {
   const v = String(process.env[envVar] || '').trim();
-  return SID_RE.test(v) ? v : null;
+  return usable(v) ? v : null;
 };
 
 export const isApproved = (row) => String(row?.approval_status || '').toLowerCase() === 'approved';
@@ -41,7 +50,7 @@ export function resolveTemplateSid(envVar) {
   if (fromEnv) return fromEnv;
   const t = byEnv(envVar);
   const row = t ? rows.get(t.key) : null;
-  return row && isApproved(row) && SID_RE.test(row.content_sid) ? row.content_sid : null;
+  return row && isApproved(row) && usable(row.content_sid) ? row.content_sid : null;
 }
 
 /** Same as resolveTemplateSid, by template key, with where the SID came from. */
@@ -51,7 +60,7 @@ export function templateSidInfo(key) {
   const fromEnv = envSid(t.envVar);
   if (fromEnv) return { sid: fromEnv, source: 'env' };
   const row = rows.get(key);
-  if (row && isApproved(row) && SID_RE.test(row.content_sid)) return { sid: row.content_sid, source: 'database' };
+  if (row && isApproved(row) && usable(row.content_sid)) return { sid: row.content_sid, source: 'database' };
   return { sid: null, source: null };
 }
 
@@ -118,6 +127,7 @@ export async function saveWhatsAppSetting(key, value, by = null) {
 }
 
 /** For tests. */
+export const _clearUnusableForTest = () => unusable.clear();
 export const _setRowsForTest = (list) => { rows = new Map(list.map((r) => [r.template_key, r])); };
 export const _setSettingsForTest = (obj) => { settings = new Map(Object.entries(obj)); };
 
