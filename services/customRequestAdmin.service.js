@@ -18,6 +18,7 @@ import { supabaseAdmin } from '../config/supabase.js';
 import logger from '../config/logger.js';
 import { sendBrandedEmail, escapeEmailHtml as esc } from './email.service.js';
 import { notifyAdmins } from './whatsappNotify.js';
+import { loadOpenRequests } from './customRequestLifecycle.service.js';
 import { CUSTOM_REQUEST_TEMPLATES } from './whatsappAutoNotify.service.js';
 
 const SITE = () => (process.env.FRONTEND_URL || process.env.APP_URL || 'https://www.umrahmarket.net').replace(/\/+$/, '');
@@ -232,6 +233,8 @@ export class CustomRequestAdminError extends Error {
 
 export async function listCustomRequestsForAdmin({ status = 'open', limit = 100 } = {}) {
   const f = REQUEST_FILTERS.includes(status) ? status : 'open';
+  // Closes requests whose client has booked since, so the tabs and counts are right.
+  await loadOpenRequests().catch((e) => logger.warn('[custom-request-admin] booking check failed', { error: e?.message }));
   let q = supabaseAdmin.from('custom_package_requests')
     .select('id, client_id, audience, details, status, created_at, updated_at, guest_email, guest_whatsapp');
   if (f !== 'all') q = q.eq('status', f);
@@ -294,7 +297,7 @@ export async function listCustomRequestsForAdmin({ status = 'open', limit = 100 
         detailRows: describeDetails(r.details || {}),
         stats: {
           sentTo: mine.length,
-          viewed: mine.filter((x) => x.status !== 'new').length,
+          viewed: mine.filter((x) => x.status !== 'new' || x.viewed_at).length,
           responded: mine.filter((x) => x.status === 'responded').length,
           declined: mine.filter((x) => x.status === 'declined').length,
         },

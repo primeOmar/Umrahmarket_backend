@@ -10,6 +10,7 @@ import { sendWhatsAppTemplate } from '../services/whatsappService.js';
 import { sendCustomRequestReplyEmail } from '../services/email.service.js';
 import { maskContactDeep, maskContactText } from '../services/contactRedaction.service.js';
 import { notify } from '../services/push.service.js';
+import { addRecipients, closeBookedRequests, inChunks, loadOpenRequests } from '../services/customRequestLifecycle.service.js';
 
 const notifyAgentsOfRequest = (agents) => notify(agents.map((a) => a.id), {
   kind: 'request',
@@ -23,6 +24,8 @@ const ROUTES = ['makkah', 'makkah_madinah', 'makkah_madinah_jeddah'];
 const CURRENCIES = ['USD', 'KES'];
 const MAX_RECIPIENTS = 200;
 const DAILY_LIMIT = 5;
+// Repeated edits within this time do not send agents another notification.
+const EDIT_NOTICE_GAP_MS = 30 * 60 * 1000;
 
 // Guest verification tokens are short-lived and scoped to this one purpose —
 // they only ever unlock POST /api/inquiries/guest, never general auth.
@@ -103,6 +106,14 @@ function sanitizeDetails(raw = {}) {
 }
 
 const agentLabel = (p) => p?.company_name || [p?.first_name, p?.last_name].filter(Boolean).join(' ') || 'Agent';
+// Key order and missing values do not count as a change.
+const sameDetails = (a, b) => {
+  const norm = (d) => JSON.stringify(Object.entries(d ?? {}).sort(([x], [y]) => (x < y ? -1 : 1)));
+  return norm(a) === norm(b);
+};
+// updated_at only moves while a request is open when the client edits it. The
+// 2 seconds allow for a database default that stamps both columns on insert.
+const editedAt = (r) => (r.updated_at && Date.parse(r.updated_at) - Date.parse(r.created_at) > 2000 ? r.updated_at : null);
 const refCode = (id) => id.slice(0, 6).toUpperCase();
 const customDashboardUrl = (requestId) => `${FRONTEND_BASE_URL}/client/dashboard?tab=custom${requestId ? `&request=${encodeURIComponent(requestId)}` : ''}`;
 
@@ -163,6 +174,27 @@ export const listAgents = async (_req, res) => {
   } catch (e) { return serverError(res, e, 'listAgents'); }
 };
 
+async function findAgents(audience, rawIds) {
+  let q = supabase.from('profiles').select('id').eq('role', 'agent').eq('approved', true);
+  if (audience === 'selected') {
+    const ids = [...new Set((Array.isArray(rawIds) ? rawIds : []).filter((i) => typeof i === 'string'))];
+    if (ids.length === 0) return [];
+    q = q.in('id', ids.slice(0, MAX_RECIPIENTS));
+  }
+  const { data, error } = await q.limit(MAX_RECIPIENTS);
+  if (error) throw error;
+  return data ?? [];
+}
+
+const activeRequestExists = (res, r) => res.status(409).json({
+  success: false,
+  code: 'ACTIVE_REQUEST',
+  request_id: r.id,
+  ref: refCode(r.id),
+  message: `You already have an open request (#${refCode(r.id)}). Edit that request instead of sending a new one.`,
+});
+
+// One open request per client: answers 409 ACTIVE_REQUEST when there is one.
 // POST /api/inquiries  { audience: 'all'|'selected', agent_ids?: [], details: {...} }
 export const createRequest = async (req, res) => {
   const clientId = req.user.id;
@@ -173,27 +205,35 @@ export const createRequest = async (req, res) => {
   if (parsed.error) return fail(res, parsed.error);
 
   try {
+    const [active] = await loadOpenRequests({ clientId });
+    if (active) return activeRequestExists(res, active);
+
     const since = new Date(Date.now() - 86400000).toISOString();
     const { count } = await supabase.from('custom_package_requests')
       .select('id', { count: 'exact', head: true }).eq('client_id', clientId).gte('created_at', since);
     if ((count ?? 0) >= DAILY_LIMIT) return fail(res, 'You have reached the daily request limit. Please try again tomorrow.', 429);
 
-    let q = supabase.from('profiles').select('id').eq('role', 'agent').eq('approved', true);
-    if (audience === 'selected') {
-      const ids = [...new Set((Array.isArray(req.body?.agent_ids) ? req.body.agent_ids : []).filter((i) => typeof i === 'string'))];
-      if (ids.length === 0) return fail(res, 'Select at least one agent.');
-      q = q.in('id', ids.slice(0, MAX_RECIPIENTS));
-    }
-    const { data: agents, error: agErr } = await q.limit(MAX_RECIPIENTS);
-    if (agErr) throw agErr;
-    if (!agents?.length) return fail(res, 'No eligible agents found for this request.', 404);
+    if (audience === 'selected' && !req.body?.agent_ids?.length) return fail(res, 'Select at least one agent.');
+    const agents = await findAgents(audience, req.body?.agent_ids);
+    if (!agents.length) return fail(res, 'No eligible agents found for this request.', 404);
 
     const { data: reqRow, error } = await supabase.from('custom_package_requests')
-      .insert([{ client_id: clientId, audience, details: parsed.details }]).select('id, created_at').single();
+      .insert([{ client_id: clientId, audience, details: parsed.details, status: 'open' }]).select('id, created_at').single();
     if (error) throw error;
 
+    // Double click or two devices: every caller sees the same first request,
+    // so only that one is kept.
+    const { data: open, error: openErr } = await supabase.from('custom_package_requests')
+      .select('id, created_at').eq('client_id', clientId).eq('status', 'open');
+    if (openErr) logger.warn('Custom request: duplicate check failed', { error: openErr.message });
+    const first = (open ?? []).sort((x, y) => Date.parse(x.created_at) - Date.parse(y.created_at) || (x.id < y.id ? -1 : 1))[0];
+    if (first && first.id !== reqRow.id) {
+      await supabase.from('custom_package_requests').delete().eq('id', reqRow.id);
+      return activeRequestExists(res, first);
+    }
+
     const { error: rcpErr } = await supabase.from('custom_request_recipients')
-      .insert(agents.map((a) => ({ request_id: reqRow.id, agent_id: a.id })));
+      .insert(agents.map((a) => ({ request_id: reqRow.id, agent_id: a.id, status: 'new' })));
     if (rcpErr) {
       await supabase.from('custom_package_requests').delete().eq('id', reqRow.id);
       throw rcpErr;
@@ -207,17 +247,82 @@ export const createRequest = async (req, res) => {
   } catch (e) { return serverError(res, e, 'createRequest'); }
 };
 
+// PUT /api/inquiries/:id  { details: {...}, audience?: 'all'|'selected', agent_ids?: [] }
+// Edits the client's open request. Agents who already have it keep it; more
+// agents can be added, or the request opened up to all agents.
+export const updateRequest = async (req, res) => {
+  const parsed = sanitizeDetails(req.body?.details);
+  if (parsed.error) return fail(res, parsed.error);
+  try {
+    const { data: found, error: findErr } = await supabase.from('custom_package_requests')
+      .select('id, client_id, audience, details, status, created_at, updated_at')
+      .eq('id', req.params.id).eq('client_id', req.user.id).maybeSingle();
+    if (findErr) throw findErr;
+    if (!found) return fail(res, 'Request not found.', 404);
+    const [reqRow] = found.status === 'open' ? await closeBookedRequests([found]) : [];
+    if (!reqRow) return fail(res, 'This request is no longer open, so it cannot be edited.', 409);
+
+    const audience = reqRow.audience === 'all' || req.body?.audience === 'all' ? 'all' : 'selected';
+    const widened = audience !== reqRow.audience;
+    const { data: rcps, error: rcpErr } = await supabase.from('custom_request_recipients')
+      .select('id, agent_id, status, client_decision').eq('request_id', reqRow.id);
+    if (rcpErr) throw rcpErr;
+    const have = new Set((rcps ?? []).map((r) => r.agent_id));
+    const added = (widened || audience === 'selected' ? await findAgents(audience, req.body?.agent_ids) : [])
+      .filter((a) => !have.has(a.id));
+
+    const changed = !sameDetails(parsed.details, reqRow.details);
+    if (!changed && !widened && !added.length) return res.json({ success: true, changed: false, notified_agents: 0 });
+
+    if (changed || widened) {
+      const { data: saved, error } = await supabase.from('custom_package_requests')
+        .update({ details: parsed.details, audience, ...(changed && { updated_at: new Date().toISOString() }) })
+        .eq('id', reqRow.id).eq('status', 'open').select('id');
+      if (error) throw error;
+      if (!saved?.length) return fail(res, 'This request is no longer open, so it cannot be edited.', 409);
+    }
+    await addRecipients(added.map((a) => ({ request_id: reqRow.id, agent_id: a.id, status: 'new' })));
+
+    if (changed) {
+      // The request is different now: agents who looked, passed or had their
+      // offer declined get it as new. Offers still waiting stay as they are.
+      const again = (rcps ?? []).filter((r) => ['viewed', 'declined'].includes(r.status) || r.client_decision === 'declined').map((r) => r.id);
+      await inChunks(again, async (ids) => {
+        const { error } = await supabase.from('custom_request_recipients')
+          .update({ status: 'new', client_decision: null, decided_at: null }).in('id', ids);
+        if (error) logger.error('Custom request edit: could not mark as new', { error: error.message });
+        return [];
+      });
+      const last = editedAt(reqRow);
+      if (have.size && (!last || Date.now() - Date.parse(last) > EDIT_NOTICE_GAP_MS)) {
+        notify([...have], {
+          kind: 'request',
+          title: 'Custom package request updated',
+          body: 'A pilgrim changed their custom Umrah package request.',
+          route: '/agent/messages',
+        });
+      }
+    }
+    if (added.length) {
+      notifyAgentsOfRequest(added);
+      void notifyNewCustomRequest(added.map((a) => a.id), parsed.details, reqRow.id);
+    }
+    return res.json({ success: true, changed: true, notified_agents: added.length });
+  } catch (e) { return serverError(res, e, 'updateRequest'); }
+};
+
 // GET /api/inquiries/mine — client's requests + agent proposals
 export const listMyRequests = async (req, res) => {
   try {
+    await loadOpenRequests({ clientId: req.user.id }); // closes it if the client has booked since
     const { data: reqs, error } = await supabase.from('custom_package_requests')
-      .select('id, audience, details, status, created_at')
+      .select('id, audience, details, status, created_at, updated_at')
       .eq('client_id', req.user.id).order('created_at', { ascending: false }).limit(50);
     if (error) throw error;
     if (!reqs?.length) return res.json({ success: true, requests: [] });
 
     const { data: rcps, error: rErr } = await supabase.from('custom_request_recipients')
-      .select('id, request_id, agent_id, status, message, price, package_id, offer, client_decision, responded_at')
+      .select('id, request_id, agent_id, status, message, price, package_id, offer, client_decision, responded_at, viewed_at')
       .in('request_id', reqs.map((r) => r.id));
     if (rErr) throw rErr;
 
@@ -235,8 +340,10 @@ export const listMyRequests = async (req, res) => {
         return {
           ...r,
           ref: refCode(r.id),
+          edited_at: r.status === 'open' ? editedAt(r) : null,
+          recipient_ids: r.audience === 'selected' ? mine.map((x) => x.agent_id) : [],
           sent_to: mine.length,
-          viewed_by: mine.filter((x) => x.status !== 'new').length,
+          viewed_by: mine.filter((x) => x.status !== 'new' || x.viewed_at).length,
           responses: mine.filter((x) => x.status === 'responded').map((x) => ({
             id: x.id,
             agent_name: maskContactText(agentLabel(profMap.get(x.agent_id))),
@@ -256,7 +363,7 @@ export const decideOffer = async (req, res) => {
   if (!accept && req.body?.decision !== 'decline') return fail(res, 'Invalid decision.');
   try {
     const { data: reqRow } = await supabase.from('custom_package_requests')
-      .select('id, status').eq('id', req.params.id).eq('client_id', req.user.id).maybeSingle();
+      .select('id, status, updated_at').eq('id', req.params.id).eq('client_id', req.user.id).maybeSingle();
     if (!reqRow) return fail(res, 'Request not found.', 404);
     if (reqRow.status !== 'open') return fail(res, 'This request is no longer open.', 409);
 
@@ -266,14 +373,20 @@ export const decideOffer = async (req, res) => {
     if (rcp.client_decision) return fail(res, 'You have already responded to this offer.', 409);
 
     const now = new Date().toISOString();
+    if (accept) {
+      // Taking the request first means two offers can never both be accepted.
+      const { data: won, error: wonErr } = await supabase.from('custom_package_requests')
+        .update({ status: 'accepted', updated_at: now }).eq('id', reqRow.id).eq('status', 'open').select('id');
+      if (wonErr) throw wonErr;
+      if (!won?.length) return fail(res, 'This request is no longer open.', 409);
+    }
     const { error } = await supabase.from('custom_request_recipients')
       .update({ client_decision: accept ? 'accepted' : 'declined', decided_at: now }).eq('id', rcp.id);
-    if (error) throw error;
-    if (accept) {
-      await supabase.from('custom_package_requests')
-        .update({ status: 'accepted', updated_at: now }).eq('id', reqRow.id);
-      void notifyOfferAccepted(rcp.id);
+    if (error) {
+      if (accept) await supabase.from('custom_package_requests').update({ status: 'open', updated_at: reqRow.updated_at }).eq('id', reqRow.id);
+      throw error;
     }
+    if (accept) void notifyOfferAccepted(rcp.id);
     notify([rcp.agent_id], {
       kind: 'offer',
       title: accept ? 'Your offer was accepted' : 'Your offer was declined',
@@ -284,72 +397,88 @@ export const decideOffer = async (req, res) => {
   } catch (e) { return serverError(res, e, 'decideOffer'); }
 };
 
-// POST /api/inquiries/:id/close
-export const closeRequest = async (req, res) => {
-  try {
-    const { data, error } = await supabase.from('custom_package_requests')
-      .update({ status: 'closed', updated_at: new Date().toISOString() })
-      .eq('id', req.params.id).eq('client_id', req.user.id).select('id').maybeSingle();
-    if (error) throw error;
-    if (!data) return fail(res, 'Request not found.', 404);
-    return res.json({ success: true });
-  } catch (e) { return serverError(res, e, 'closeRequest'); }
-};
+// POST /api/inquiries/:id/close — kept for older app versions. A request now
+// ends only when the client accepts an offer or books a package.
+export const closeRequest = (_req, res) =>
+  fail(res, 'A request stays open until you accept an offer or book a package. You can edit it on the website at any time.', 409);
 
 // ── Agent ────────────────────────────────────────────────────────────────────
+
+const RECIPIENT_COLS = 'id, request_id, status, message, price, package_id, offer, client_decision, responded_at, created_at';
+
+/**
+ * What this agent sees: every open request sent to them, plus the ones where
+ * their own offer was accepted. An "all agents" request also reaches agents
+ * who were approved after it was sent (or were past MAX_RECIPIENTS).
+ */
+async function agentInbox(agent) {
+  const open = await loadOpenRequests();
+  const mineIn = (ids) => inChunks(ids, async (chunk) => {
+    const { data, error } = await supabase.from('custom_request_recipients')
+      .select(RECIPIENT_COLS).eq('agent_id', agent.id).in('request_id', chunk);
+    if (error) throw error;
+    return data ?? [];
+  });
+  let rcps = await mineIn(open.map((r) => r.id));
+
+  if (agent.approved === true) {
+    const have = new Set(rcps.map((r) => r.request_id));
+    const missing = open.filter((r) => r.audience === 'all' && !have.has(r.id)).map((r) => r.id);
+    if (missing.length) {
+      try {
+        await addRecipients(missing.map((id) => ({ request_id: id, agent_id: agent.id, status: 'new' })));
+        rcps = rcps.concat(await mineIn(missing));
+      } catch (e) {
+        logger.error('Custom requests: could not add agent to open requests', { agentId: agent.id, error: e?.message });
+      }
+    }
+  }
+
+  const { data: won, error } = await supabase.from('custom_request_recipients')
+    .select(RECIPIENT_COLS).eq('agent_id', agent.id).eq('client_decision', 'accepted')
+    .order('created_at', { ascending: false }).limit(50);
+  if (error) throw error;
+  const wonIds = (won ?? []).map((r) => r.request_id);
+  const { data: wonReqs, error: wonErr } = wonIds.length
+    ? await supabase.from('custom_package_requests')
+      .select('id, audience, details, status, created_at, updated_at').in('id', wonIds).eq('status', 'accepted')
+    : { data: [] };
+  if (wonErr) throw wonErr;
+
+  const requests = new Map([...open, ...(wonReqs ?? [])].map((r) => [r.id, r]));
+  const rows = new Map(); // one row per request
+  for (const r of [...rcps, ...(won ?? [])]) {
+    if (requests.has(r.request_id) && !rows.has(r.request_id)) rows.set(r.request_id, { rcp: r, request: requests.get(r.request_id) });
+  }
+  return [...rows.values()].sort((x, y) => Date.parse(y.request.created_at) - Date.parse(x.request.created_at));
+}
+
+const unreadIn = (inbox) => inbox.filter(({ rcp, request }) => rcp.status === 'new' && request.status === 'open').length;
 
 // GET /api/inquiries/agent/incoming — anonymised: no client identity
 export const listIncoming = async (req, res) => {
   try {
-    // Agents approved after a broadcast ("all agents") request was sent never
-    // got a recipient row; attach them to still-open broadcasts on first load.
-    const { data: me } = await supabase.from('profiles').select('role, approved').eq('id', req.user.id).maybeSingle();
-    if (me?.role === 'agent' && me.approved) {
-      const [{ data: open }, { data: have }] = await Promise.all([
-        supabase.from('custom_package_requests').select('id').eq('audience', 'all').eq('status', 'open').limit(200),
-        supabase.from('custom_request_recipients').select('request_id').eq('agent_id', req.user.id),
-      ]);
-      const haveSet = new Set((have ?? []).map((x) => x.request_id));
-      const missing = (open ?? []).filter((x) => !haveSet.has(x.id));
-      if (missing.length) {
-        await supabase.from('custom_request_recipients').upsert(
-          missing.map((x) => ({ request_id: x.id, agent_id: req.user.id })),
-          { onConflict: 'request_id,agent_id', ignoreDuplicates: true },
-        );
-      }
-    }
-
-    const { data: rcps, error } = await supabase.from('custom_request_recipients')
-      .select('id, request_id, status, message, price, package_id, offer, client_decision, responded_at, created_at')
-      .eq('agent_id', req.user.id).order('created_at', { ascending: false }).limit(100);
-    if (error) throw error;
-    if (!rcps?.length) return res.json({ success: true, requests: [], unread: 0 });
-
-    const { data: reqs, error: qErr } = await supabase.from('custom_package_requests')
-      .select('id, audience, details, status, created_at').in('id', rcps.map((r) => r.request_id));
-    if (qErr) throw qErr;
-    const map = new Map((reqs ?? []).map((r) => [r.id, r]));
-
-    const requests = rcps.filter((r) => map.has(r.request_id)).map((r) => {
-      const q = map.get(r.request_id);
-      return {
+    const inbox = await agentInbox(req.user);
+    return res.json({
+      success: true,
+      approved: req.user.approved === true,
+      unread: unreadIn(inbox),
+      requests: inbox.map(({ rcp: r, request: q }) => ({
         recipient_id: r.id, ref: refCode(r.request_id), audience: q.audience, details: q.details,
         request_status: q.status, my_status: r.status, my_message: r.message, my_price: r.price,
         my_package_id: r.package_id, my_offer: r.offer ?? null, client_decision: r.client_decision ?? null,
         received_at: r.created_at, responded_at: r.responded_at,
-      };
+        edited_at: q.status === 'open' ? editedAt(q) : null,
+      })),
     });
-    return res.json({ success: true, requests, unread: requests.filter((r) => r.my_status === 'new' && r.request_status === 'open').length });
   } catch (e) { return serverError(res, e, 'listIncoming'); }
 };
 
-// GET /api/inquiries/agent/unread-count — cheap, polled by the dashboard badge
+// GET /api/inquiries/agent/unread-count — polled by the dashboard badge; counts
+// exactly what the list shows as new.
 export const unreadCount = async (req, res) => {
   try {
-    const { count, error } = await supabase.from('custom_request_recipients')
-      .select('id', { count: 'exact', head: true }).eq('agent_id', req.user.id).eq('status', 'new');
-    if (error) throw error;
-    return res.json({ success: true, unread: count ?? 0 });
+    return res.json({ success: true, unread: unreadIn(await agentInbox(req.user)) });
   } catch (e) { return serverError(res, e, 'unreadCount'); }
 };
 
@@ -383,8 +512,10 @@ export const respond = async (req, res) => {
     if (rcp.client_decision) return fail(res, 'The client has already responded to this offer.', 409);
 
     const { data: reqRow } = await supabase.from('custom_package_requests')
-      .select('id, status, client_id, guest_whatsapp, guest_email').eq('id', rcp.request_id).maybeSingle();
-    if (reqRow?.status !== 'open') return fail(res, 'This request is closed.', 409);
+      .select('id, status, client_id, created_at, guest_whatsapp, guest_email').eq('id', rcp.request_id).maybeSingle();
+    if (reqRow?.status !== 'open' || !(await closeBookedRequests([reqRow])).length) {
+      return fail(res, 'This request is no longer open. The pilgrim accepted an offer or booked a package.', 409);
+    }
 
     let package_id = null;
     if (!decline && typeof req.body?.package_id === 'string' && req.body.package_id) {

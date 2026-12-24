@@ -1,7 +1,7 @@
 import express from 'express';
 import { verifyToken, requireUserType } from '../middleware/auth.middleware.js';
 import {
-  listAgents, createRequest, listMyRequests, closeRequest,
+  listAgents, createRequest, updateRequest, listMyRequests, closeRequest,
   decideOffer, listIncoming, unreadCount, markViewed, respond,
 } from '../controllers/inquiries.controller.js';
 
@@ -25,6 +25,7 @@ router.post('/agent/:recipientId/respond', requireUserType(['agent']), respond);
 router.get('/agents', requireUserType(['client']), listAgents);
 router.get('/mine', requireUserType(['client']), listMyRequests);
 router.post('/', requireUserType(['client']), createRequest);
+router.put('/:id', requireUserType(['client']), updateRequest);
 router.post('/:id/close', requireUserType(['client']), closeRequest);
 router.post('/:id/offers/:recipientId/decision', requireUserType(['client']), decideOffer);
 
