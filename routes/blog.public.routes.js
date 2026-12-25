@@ -1,4 +1,5 @@
 import express from 'express';
+import rateLimit from 'express-rate-limit';
 import { supabaseAdmin as supabase } from '../config/supabase.js';
 
 const router = express.Router();
@@ -41,7 +42,8 @@ router.get('/', async (req, res) => {
 
 // ─────────────────────────────────────────────────────────────────────────────
 // GET /blog/:slug — single published post, for /blog/:slug.
-// Best-effort view_count increment — never blocks or fails the response.
+// Opening it does not count as a view: robots and page previews open it too.
+// The reader's browser reports the view (POST /:slug/view below).
 // ─────────────────────────────────────────────────────────────────────────────
 router.get('/:slug', async (req, res) => {
   try {
@@ -56,17 +58,10 @@ router.get('/:slug', async (req, res) => {
 
     if (error || !data) return res.status(404).json({ success: false, message: 'Post not found' });
 
-    supabase
-      .from('blog_posts')
-      .update({ view_count: (data.view_count || 0) + 1 })
-      .eq('id', data.id)
-      .then(() => {})
-      .catch(() => {});
-
     // Read next
     const { data: related } = await supabase
       .from('blog_posts')
-      .select('id, slug, title, excerpt, category, cover_image_url, published_at, content')
+      .select('id, slug, title, excerpt, category, cover_image_url, view_count, published_at, content')
       .eq('status', 'published')
       .neq('id', data.id)
       .order('published_at', { ascending: false })
@@ -77,6 +72,37 @@ router.get('/:slug', async (req, res) => {
     return res.json({ success: true, data: { ...data, related: next } });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Failed to fetch post' });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// POST /blog/:slug/view — one reader has the article open. The website sends it
+// once per browser per post, after a few seconds on the page.
+// ─────────────────────────────────────────────────────────────────────────────
+const BOT = /bot|crawl|spider|slurp|preview|headless|lighthouse|facebookexternalhit|whatsapp/i;
+// Many phones share one address on mobile networks, so this is generous.
+const viewLimiter = rateLimit({ windowMs: 15 * 60_000, max: 60, standardHeaders: true, legacyHeaders: false, message: { success: false, message: 'Too many requests.' } });
+
+router.post('/:slug/view', viewLimiter, async (req, res) => {
+  try {
+    const robot = BOT.test(req.get('user-agent') || 'bot');
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const { data: post, error } = await supabase
+        .from('blog_posts').select('id, view_count').eq('slug', req.params.slug).eq('status', 'published').maybeSingle();
+      if (error) throw error;
+      if (!post) return res.status(404).json({ success: false, message: 'Post not found' });
+      const count = post.view_count || 0;
+      if (robot) return res.json({ success: true, data: { view_count: count } });
+
+      // Only write if nobody else was counted in between; otherwise read again.
+      const write = supabase.from('blog_posts').update({ view_count: count + 1 }).eq('id', post.id);
+      const { data: saved, error: failed } = await (post.view_count == null ? write.is('view_count', null) : write.eq('view_count', count)).select('id');
+      if (failed) throw failed;
+      if (saved?.length) return res.json({ success: true, data: { view_count: count + 1 } });
+    }
+    return res.status(503).json({ success: false, message: 'Busy, please try again' });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Could not count the view' });
   }
 });
 
