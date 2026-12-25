@@ -111,6 +111,21 @@ router.post('/upload-image', authenticateSuperadmin, imageUpload.single('image')
   }
 });
 
+// How the post looks. Same ids as the website's src/blog/blogFormat.js.
+const LAYOUTS = ['classic', 'cover', 'magazine', 'photo'];
+
+/**
+ * Saves a post. Before sql/2026-12-26_blog_layout.sql is run the layout can't be
+ * stored: the post is still saved, and the editor is told why.
+ */
+async function savePost(row, write) {
+  const first = await write(row);
+  if (row.layout === undefined || !['PGRST204', '42703'].includes(first.error?.code)) return first;
+  const { layout, ...rest } = row;
+  const second = await write(rest);
+  return { ...second, warning: layout === 'classic' ? undefined : 'Saved, but without the layout. Run sql/2026-12-26_blog_layout.sql in Supabase, then save again.' };
+}
+
 const slugify = (str = '') =>
   str
     .toString()
@@ -294,7 +309,7 @@ router.post('/', authenticateSuperadmin, async (req, res) => {
       cover_image_url, cover_image_key, cover_video_url, cover_video_key,
       attachment_url, attachment_key, attachment_name,
       category, tags, status, meta_title, meta_description,
-      author_name, author_avatar_url,
+      author_name, author_avatar_url, layout,
     } = req.body || {};
 
     if (!title || !content) {
@@ -304,9 +319,7 @@ router.post('/', authenticateSuperadmin, async (req, res) => {
     const safeStatus = status === 'published' ? 'published' : 'draft';
     const slug = await ensureUniqueSlug(slugify(rawSlug || title));
 
-    const { data, error } = await supabase
-      .from('blog_posts')
-      .insert({
+    const { data, error, warning } = await savePost({
         title,
         slug,
         excerpt:            excerpt || null,
@@ -327,15 +340,14 @@ router.post('/', authenticateSuperadmin, async (req, res) => {
         author_name:         author_name || req.superadmin?.name || 'UmrahMarket Team',
         author_avatar_url:   author_avatar_url || null,
         published_at:        safeStatus === 'published' ? new Date().toISOString() : null,
-      })
-      .select()
-      .single();
+        layout:              LAYOUTS.includes(layout) ? layout : 'classic',
+      }, (row) => supabase.from('blog_posts').insert(row).select().single());
 
     if (error) throw error;
 
     await logAuditActionSafe(req.superadmin?.id, 'CREATE_BLOG_POST', 'blog_post', data.id, `Created "${title}"`, req);
 
-    return res.status(201).json({ success: true, data });
+    return res.status(201).json({ success: true, data: { ...data, warning } });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Failed to create blog post' });
   }
@@ -361,7 +373,7 @@ router.put('/:id', authenticateSuperadmin, async (req, res) => {
       cover_image_url, cover_image_key, cover_video_url, cover_video_key,
       attachment_url, attachment_key, attachment_name,
       category, tags, status, meta_title, meta_description,
-      author_name, author_avatar_url,
+      author_name, author_avatar_url, layout,
     } = req.body || {};
 
     const update = {};
@@ -374,6 +386,7 @@ router.put('/:id', authenticateSuperadmin, async (req, res) => {
     if (meta_description !== undefined)  update.meta_description = meta_description;
     if (author_name !== undefined)       update.author_name = author_name;
     if (author_avatar_url !== undefined) update.author_avatar_url = author_avatar_url;
+    if (LAYOUTS.includes(layout))        update.layout = layout;
 
     // Re-slug only if the title changed and no explicit slug override was sent
     if (rawSlug !== undefined) {
@@ -405,12 +418,8 @@ router.put('/:id', authenticateSuperadmin, async (req, res) => {
       }
     }
 
-    const { data, error } = await supabase
-      .from('blog_posts')
-      .update(update)
-      .eq('id', id)
-      .select()
-      .single();
+    const { data, error, warning } = await savePost(update,
+      (row) => supabase.from('blog_posts').update(row).eq('id', id).select().single());
 
     if (error) throw error;
 
@@ -427,7 +436,7 @@ router.put('/:id', authenticateSuperadmin, async (req, res) => {
 
     await logAuditActionSafe(req.superadmin?.id, 'UPDATE_BLOG_POST', 'blog_post', id, `Updated "${data.title}"`, req);
 
-    return res.json({ success: true, data });
+    return res.json({ success: true, data: { ...data, warning } });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Failed to update blog post' });
   }

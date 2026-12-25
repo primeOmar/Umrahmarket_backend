@@ -3,31 +3,37 @@ import { supabaseAdmin as supabase } from '../config/supabase.js';
 
 const router = express.Router();
 
+// Same pace as the website (src/blog/blogFormat.js): 220 words a minute.
+const readingMinutes = (content) => Math.max(1, Math.round(String(content || '').split(/\s+/).filter(Boolean).length / 220));
+const toCard = ({ content, ...post }) => ({ ...post, reading_minutes: readingMinutes(content) });
+
 // ─────────────────────────────────────────────────────────────────────────────
 // GET /blog — published posts only, for the public /blog index.
 // Query: ?category=News&limit=20&offset=0
 // ─────────────────────────────────────────────────────────────────────────────
 router.get('/', async (req, res) => {
   try {
-    const { category, limit = 20, offset = 0 } = req.query;
+    const { category } = req.query;
+    const limit = Math.min(50, Math.max(1, Number.parseInt(req.query.limit, 10) || 20));
+    const offset = Math.max(0, Number.parseInt(req.query.offset, 10) || 0);
 
     let query = supabase
       .from('blog_posts')
       .select(`
         id, slug, title, excerpt, cover_image_url, cover_video_url,
         author_name, author_avatar_url, category, tags,
-        view_count, published_at
+        view_count, published_at, content
       `)
       .eq('status', 'published')
       .order('published_at', { ascending: false })
-      .range(Number(offset), Number(offset) + Number(limit) - 1);
+      .range(offset, offset + limit - 1);
 
     if (category && category !== 'all') query = query.eq('category', category);
 
     const { data, error } = await query;
     if (error) throw error;
 
-    return res.json({ success: true, data: data || [] });
+    return res.json({ success: true, data: (data || []).map(toCard) });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Failed to fetch posts' });
   }
@@ -57,17 +63,18 @@ router.get('/:slug', async (req, res) => {
       .then(() => {})
       .catch(() => {});
 
-    // Related posts — same category, most recent, excluding this one
+    // Read next
     const { data: related } = await supabase
       .from('blog_posts')
-      .select('id, slug, title, excerpt, cover_image_url, published_at')
+      .select('id, slug, title, excerpt, category, cover_image_url, published_at, content')
       .eq('status', 'published')
-      .eq('category', data.category)
       .neq('id', data.id)
       .order('published_at', { ascending: false })
-      .limit(3);
+      .limit(30);
+    // The same topic first, then the newest of the rest.
+    const next = (related || []).sort((a, b) => Number(b.category === data.category) - Number(a.category === data.category)).slice(0, 3).map(toCard);
 
-    return res.json({ success: true, data: { ...data, related: related || [] } });
+    return res.json({ success: true, data: { ...data, related: next } });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Failed to fetch post' });
   }
