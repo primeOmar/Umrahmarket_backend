@@ -271,9 +271,18 @@ mock.module(APP('lib/passportOcr.js'), { namedExports: { extractPassport: async 
 mock.module(APP('middleware/uploads/PassportUpload.js'), {
   namedExports: {
     uploadPassportBuffer: async () => spies.stored ?? {}, uploadFacePhotoBuffer: async () => ({}),
+    deletePassportFilesFor: async () => 0,
     deletePassportKeys: async (keys) => { spies.deletedPassports.push(...keys); },
     parsePassportImage: (_req, _res, next) => next(), validatePassportFile: (_req, _res, next) => next(),
     getPassportSignedUrl: async (key, expiresIn = 300) => `https://signed.test.invalid/${key}?expires=${expiresIn}`,
+  },
+});
+// WhatsApp codes: off unless a test sets spies.codes = { sent: [], right: '123456' }.
+mock.module(APP('services/guestVerification.service.js'), {
+  namedExports: {
+    isGuestVerificationConfigured: () => !!spies.codes, toE164: (p) => p,
+    sendGuestWhatsAppOtp: async (to) => { if (spies.codes.fail) return { ok: false }; spies.codes.sent.push(to); return { ok: true }; },
+    checkGuestWhatsAppOtp: async (to, code) => ({ ok: true, approved: spies.codes.sent.includes(to) && code === spies.codes.right }),
   },
 });
 mock.module(APP('services/savings.service.js'), {

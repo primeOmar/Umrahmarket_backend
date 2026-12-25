@@ -187,7 +187,8 @@ async function logAndReturn({ ok, to, templateSid, templateName, variables, cate
     to_number: to,
     template_sid: templateSid,
     template_name: templateName,
-    variables,
+    // Sign-in links are never kept in the message log.
+    variables: Object.fromEntries(Object.entries(variables || {}).map(([k, v]) => [k, meta.hideVars?.includes(k) ? '(hidden)' : v])),
     status: ok ? (status || 'sent') : 'failed',
     error_code: errorCode || null,
     error_message: error || null,

@@ -230,7 +230,7 @@ const maxSize = 200 * 1024 * 1024; // 200 MB
     });
     return res.status(413).json({
       success: false,
-      error:   'Request entity too large. Maximum allowed size is 10 MB.',
+      error:   'Request entity too large. Maximum allowed size is 200 MB.',
     });
   }
 

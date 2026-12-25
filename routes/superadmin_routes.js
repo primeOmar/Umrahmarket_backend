@@ -24,6 +24,7 @@ import whatsappAdminRouter from './whatsappRoutes.js';
 // ⚠️ Adjust this path if email.service.js doesn't live under ../services/
 // in your repo — this mirrors config/security.config.js's relative depth.
 import { sendBroadcastEmail, sendPasswordResetEmail, sendBrandedEmail } from '../services/email.service.js';
+import { authRateLimiter } from '../middleware/security.middleware.js';
 import { adminOtp, checkAdminOtp } from '../services/adminOtp.service.js';
 import logger from '../config/logger.js';
 const router = express.Router();
@@ -348,7 +349,7 @@ export async function authenticateSuperadmin(req, res, next) {
 // AUTH – REGISTER
 // ─────────────────────────────────────────────────────────────────────────────
 
-router.post('/register', async (req, res) => {
+router.post('/register', authRateLimiter, async (req, res) => {
   try {
     const { username, email, fullName, password, confirmPassword, registerSecret } = req.body;
 
@@ -460,7 +461,7 @@ router.post('/register', async (req, res) => {
 // AUTH – LOGIN
 // ─────────────────────────────────────────────────────────────────────────────
 
-router.post('/login', async (req, res) => {
+router.post('/login', authRateLimiter, async (req, res) => {
   try {
     const { email, password } = req.body;
     const clientIp  = getClientIp(req);
@@ -622,7 +623,7 @@ const RESET_SECRET = () => `${process.env.JWT_SECRET}:superadmin-password-reset`
 const resetFingerprint = (passwordHash) => hashToken(String(passwordHash || ''));
 const resetCooldown = new Map();
 
-router.post('/forgot-password', async (req, res) => {
+router.post('/forgot-password', authRateLimiter, async (req, res) => {
   const generic = {
     success: true,
     message: 'If that email belongs to a superadmin account, a password reset link has been sent.',
@@ -751,7 +752,7 @@ router.post('/reset-password', async (req, res) => {
 // AUTH – VERIFY 2FA
 // ─────────────────────────────────────────────────────────────────────────────
 
-router.post('/verify-2fa', async (req, res) => {
+router.post('/verify-2fa', authRateLimiter, async (req, res) => {
   try {
     const { sessionToken, code } = req.body;
     const clientIp  = getClientIp(req);

@@ -413,9 +413,18 @@ export const saveContactInfo = async (req, res) => {
       });
     }
 
+    // The email signs people in and receives their passport and booking emails,
+    // so an unconfirmed one never replaces it. Only a missing one is filled in.
+    const { data: profile, error: readErr } = await supabaseAdmin.from('profiles').select('email').eq('id', userId).maybeSingle();
+    if (readErr) throw readErr;
+    const accountEmail = profile?.email || cleanEmail;
+    if (accountEmail.toLowerCase() !== cleanEmail) {
+      return res.status(400).json({ success: false, code: 'EMAIL_NOT_CHANGED', message: `Your account email is ${accountEmail}. To change it, write to support@umrahmarket.net.` });
+    }
+
     const { error } = await supabaseAdmin
       .from('profiles')
-      .update({ email: cleanEmail, phone: cleanPhone, updated_at: new Date().toISOString() })
+      .update({ email: accountEmail, phone: cleanPhone, updated_at: new Date().toISOString() })
       .eq('id', userId);
 
     if (error) {
@@ -424,7 +433,7 @@ export const saveContactInfo = async (req, res) => {
     }
 
     logger.info('[saveContactInfo] saved', { userId });
-    return res.json({ success: true, contact: { email: cleanEmail, phone: cleanPhone } });
+    return res.json({ success: true, contact: { email: accountEmail, phone: cleanPhone } });
   } catch (err) {
     logger.error('[saveContactInfo] unexpected error', { error: err.message });
     return res.status(500).json({ success: false, message: 'Could not save contact details. Please try again.' });

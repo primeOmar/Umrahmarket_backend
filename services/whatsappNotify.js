@@ -59,7 +59,8 @@ export async function sendTemplate(key, { to, values = {}, meta = {} }) {
     return await sendWhatsAppTemplate({
       to, templateSid: sid, templateName: key,
       variables: buildVariables(key, values),
-      category: categoryFor(t), meta,
+      category: categoryFor(t),
+      meta: t.secretVars ? { ...meta, hideVars: t.secretVars.map((name) => String(t.vars.indexOf(name) + 1)) } : meta,
     });
   } catch (err) {
     logger.error('[whatsappNotify] send failed', { key, error: err.message });

@@ -4,13 +4,14 @@
 // is travelling, budget, WhatsApp number) and one saved passport per traveller.
 // A saved passport can be used later when booking (controllers/passport →
 // useSavedPassport). Messages: services/umrahWaitlistNotify.service.js.
-// Tables: sql/2026-12-24_umrah_waitlist.sql.
+// Tables: sql/2026-12-24_umrah_waitlist.sql, sql/2026-12-25_waitlist_phone_verified.sql.
 import { supabaseAdmin } from '../config/supabase.js';
 import logger from '../config/logger.js';
 import { extractPassport } from '../lib/passportOcr.js';
 import { uploadPassportBuffer, deletePassportKeys } from '../middleware/uploads/PassportUpload.js';
 import { getUsdKesRate, kesToUsd } from './currency.service.js';
 import { deriveClientCountry, isCountryPricingAvailable, resolvePriceTiers } from './pricing.service.js';
+import { phoneProvenAt } from './umrahWaitlistPhone.service.js';
 import { isPackageExpired, notExpiredFilter } from '../utils/packageExpiry.js';
 
 export class WaitlistError extends Error {
@@ -28,7 +29,7 @@ export const CONFIRMED = new Set(['verified', 'manual_review']);
 /** Unwrap a Supabase result; a missing table says which SQL to run. */
 export function must({ data, error }) {
   if (!error) return data;
-  if (MISSING.has(error.code)) throw new WaitlistError('The waiting list is not set up yet: run sql/2026-12-24_umrah_waitlist.sql in Supabase.', 503, 'MIGRATION_REQUIRED');
+  if (MISSING.has(error.code)) throw new WaitlistError('The waiting list is not set up yet: run sql/2026-12-24_umrah_waitlist.sql, then sql/2026-12-25_waitlist_phone_verified.sql, in Supabase.', 503, 'MIGRATION_REQUIRED');
   throw Object.assign(new Error(error.message), { code: error.code });
 }
 
@@ -106,6 +107,7 @@ export async function passportsOf(userId) {
 export async function saveEntry(userId, body, { needsPassword = false } = {}) {
   const row = { ...(await cleanEntry(body)), updated_at: iso() };
   const old = await entryOf(userId);
+  row.phone_verified_at = phoneProvenAt(row.phone, body.phoneProof, old);
   if (old) {
     const gone = (await passportsOf(userId)).filter((p) => p.traveler_index >= travellersOf(row));
     if (gone.some((p) => p.verification_status !== 'draft')) {
@@ -120,8 +122,10 @@ export async function saveEntry(userId, body, { needsPassword = false } = {}) {
   }
   // Google never shares a phone number, so the account often has none yet.
   const { data: profile } = await supabaseAdmin.from('profiles').select('phone').eq('id', userId).maybeSingle();
-  if (profile && !profile.phone) await supabaseAdmin.from('profiles').update({ phone: row.phone }).eq('id', userId);
-  return { created: !old, phoneSaved: !!profile && !profile.phone };
+  // And a wrong number that came from this form is corrected there too.
+  const fix = !!profile && (!profile.phone || (!!row.phone_verified_at && profile.phone === old?.phone && profile.phone !== row.phone));
+  if (fix) await supabaseAdmin.from('profiles').update({ phone: row.phone }).eq('id', userId);
+  return { created: !old, phoneSaved: fix };
 }
 
 // ── Passports ───────────────────────────────────────────────────────────────
@@ -272,7 +276,7 @@ export function entryView(e) {
   return {
     travelWhen: e.travel_when, adults: e.adults, children: e.children, infants: e.infants,
     budgetAmount: Number(e.budget_amount), budgetCurrency: e.budget_currency, budgetUsd: Number(e.budget_usd),
-    departureCity: e.departure_city, notes: e.notes, phone: e.phone,
+    departureCity: e.departure_city, notes: e.notes, phone: e.phone, phoneProven: !!e.phone_verified_at,
     joinedAt: e.created_at, reopenedNotifiedAt: e.reopened_notified_at || null,
   };
 }
@@ -293,12 +297,8 @@ export async function openPackages() {
   return (data || []).filter((p) => p.type !== 'hajj' && !isPackageExpired(p));
 }
 
-/**
- * Up to `limit` packages this person can book: within budget first (their
- * month, then the earliest departure). With none in budget, the cheapest ones,
- * marked `inBudget: false`, so messages never claim otherwise.
- */
-export function matchPackages(packages, entry, { phone, passports = [], limit = 3 } = {}) {
+/** Packages this person can book: `fits` their budget (their month, then the earliest departure), and `over` it (cheapest first). */
+function sortForBudget(packages, entry, { phone, passports = [] }) {
   const { own, all } = countriesFor(phone || entry.phone, passports);
   const month = /^\d{4}-\d{2}$/.test(entry.travel_when) ? entry.travel_when : null;
   const priced = packages.filter((p) => all.every((c) => isCountryPricingAvailable(p, c)))
@@ -308,8 +308,24 @@ export function matchPackages(packages, entry, { phone, passports = [], limit = 
     }))
     .filter((p) => p.priceUsd > 0)
     .map((p) => ({ ...p, inBudget: p.priceUsd <= Number(entry.budget_usd), inMonth: !!month && String(p.availableFrom || '').startsWith(month) }));
-  const fits = priced.filter((p) => p.inBudget);
-  if (!fits.length) return priced.sort((a, b) => a.priceUsd - b.priceUsd).slice(0, limit);
-  return fits.sort((a, b) => Number(b.inMonth) - Number(a.inMonth)
-    || String(a.availableFrom || '9').localeCompare(String(b.availableFrom || '9')) || a.priceUsd - b.priceUsd).slice(0, limit);
+  return {
+    fits: priced.filter((p) => p.inBudget).sort((a, b) => Number(b.inMonth) - Number(a.inMonth)
+      || String(a.availableFrom || '9').localeCompare(String(b.availableFrom || '9')) || a.priceUsd - b.priceUsd),
+    over: priced.filter((p) => !p.inBudget).sort((a, b) => a.priceUsd - b.priceUsd),
+  };
+}
+
+/**
+ * For messages: up to `limit` packages within budget. With none in budget, the
+ * cheapest ones, marked `inBudget: false`, so messages never claim otherwise.
+ */
+export function matchPackages(packages, entry, { limit = 3, ...who } = {}) {
+  const { fits, over } = sortForBudget(packages, entry, who);
+  return (fits.length ? fits : over).slice(0, limit);
+}
+
+/** For the dashboard: packages within budget, then others above it. */
+export function packagesFor(packages, entry, { limit = 6, ...who } = {}) {
+  const { fits, over } = sortForBudget(packages, entry, who);
+  return [...fits.slice(0, limit), ...over.slice(0, limit)];
 }

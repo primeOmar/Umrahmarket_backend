@@ -8,7 +8,7 @@ import { sendBrandedEmail, escapeEmailHtml as esc } from './email.service.js';
 import { notifyUser } from './passportReview.service.js';
 import { sendTemplate, templateSid } from './whatsappNotify.js';
 import { optedOutNumbers } from './whatsappBroadcast.service.js';
-import { createVerifyLink } from './emailVerification.service.js';
+import { linkToken, linkUrl } from './umrahWaitlistLink.service.js';
 import { matchPackages, must, openPackages, passportsOf } from './umrahWaitlist.service.js';
 
 const LIST = 'umrah_waitlist';
@@ -35,8 +35,9 @@ async function email(profile, mail) {
 /**
  * Called after a passport is saved. Email and WhatsApp go out for the first
  * passport only, so a family adding five is not messaged five times; every
- * passport gets a bell notification. An account that is not confirmed yet gets
- * its "confirm my account" link in this same email. Never throws.
+ * passport gets a bell notification. While the account is not active, both
+ * carry the same link: it activates the account, signs in and opens the
+ * waiting list. Never throws.
  */
 export async function notifyPassportReceived(userId, travellerName) {
   try {
@@ -49,23 +50,44 @@ export async function notifyPassportReceived(userId, travellerName) {
     if (!entry) return;
     const profile = await profileOf(userId);
     const name = profile?.first_name || 'there';
-    const confirmUrl = profile?.email && !profile.email_verified ? await createVerifyLink(userId, { next: 'waitlist' }) : null;
+    const token = linkToken(profile, entry);
+    const activate = !!token && !profile.email_verified;
+    const link = token ? linkUrl(token) : dashboard();
     await Promise.all([
-      whatsapp('waitlist_passport_received', entry, profile, { name, traveler: travellerName }),
+      // The older template (its button only opens the site) goes out until WhatsApp
+      // approves the newer one, and to numbers never proven with a code.
+      token && entry.phone_verified_at && templateSid('waitlist_activate')
+        ? whatsapp('waitlist_activate', entry, profile, { name, traveler: travellerName, token })
+        : whatsapp('waitlist_passport_received', entry, profile, { name, traveler: travellerName }),
       email(profile, {
-        subject: confirmUrl ? 'We have your passport: confirm your account' : 'We have received your passport',
-        preheader: confirmUrl ? 'One last step: confirm your UmrahMarket account.' : 'You are on the Umrah waiting list. We will tell you when Umrah reopens.',
+        subject: activate ? 'We have your passport: open your account' : 'We have received your passport',
+        preheader: activate ? 'One tap opens your account and your waiting list.' : 'You are on the Umrah waiting list. We will tell you when Umrah reopens.',
         bodyHtml: P(`Assalamu alaikum ${esc(name)},`)
           + P(`We have received the passport for <strong>${esc(travellerName)}</strong>, and you are on the UmrahMarket waiting list.`)
-          + (confirmUrl ? P('<strong>One last step:</strong> confirm your UmrahMarket account to see your waiting list details in your dashboard.') + button(confirmUrl, 'Confirm my account')
-            + '<p style="margin:12px 0 22px;font-size:13px;color:#6b7280">This link works for 24 hours. If you did not join the waiting list, ignore this email.</p>' : '')
+          + (activate ? P('Tap the button to activate your UmrahMarket account. You will see your details, your progress, and packages for your budget.') + button(link, 'Open my waiting list')
+            + '<p style="margin:12px 0 22px;font-size:13px;color:#6b7280">This link signs you in, so do not share it. It works for 30 days. If you did not join the waiting list, ignore this email.</p>' : '')
           + P('We will email and WhatsApp you as soon as Umrah reopens, with packages that match your budget. Your passport is saved, so booking will be quicker.')
           + P('This is not a booking and nothing has been charged. Your passport is stored privately and is only shared with an agent if you book. You can change your details or leave the list at any time.')
-          + (confirmUrl ? '' : button(dashboard(), 'View my details')),
-        text: `Assalamu alaikum ${name},\n\nWe have received the passport for ${travellerName}, and you are on the UmrahMarket waiting list. We will email and WhatsApp you as soon as Umrah reopens, with packages that match your budget.\n\nThis is not a booking and nothing has been charged. ${confirmUrl ? `One last step: confirm your UmrahMarket account (this link works for 24 hours): ${confirmUrl}\n\nIf you did not join the waiting list, ignore this email.` : `View or change your details: ${dashboard()}`}`,
+          + (activate ? '' : button(link, 'View my details')),
+        text: `Assalamu alaikum ${name},\n\nWe have received the passport for ${travellerName}, and you are on the UmrahMarket waiting list. We will email and WhatsApp you as soon as Umrah reopens, with packages that match your budget.\n\nThis is not a booking and nothing has been charged. ${activate ? `Open this link to activate your account and see your waiting list: ${link}\n\nIt signs you in, so do not share it. It works for 30 days. If you did not join the waiting list, ignore this email.` : `View or change your details: ${link}`}`,
       }),
     ]);
   } catch (err) { logger.error('[waitlist] passport received message failed', { userId, error: err.message }); }
+}
+
+/** The same link by email, for people who ask for it again. Returns whether there was one to send. */
+export async function sendLinkEmail(profile, entry) {
+  const token = linkToken(profile, entry);
+  if (!token) return false;
+  const url = linkUrl(token);
+  const name = profile.first_name || 'there';
+  await email(profile, {
+    subject: 'Open your UmrahMarket waiting list', preheader: 'One tap opens your account and your waiting list.',
+    bodyHtml: P(`Assalamu alaikum ${esc(name)},`) + P('Tap the button to open your account and your waiting list.') + button(url, 'Open my waiting list')
+      + '<p style="margin:12px 0 0;font-size:13px;color:#6b7280">This link signs you in, so do not share it. It works for 30 days. If you did not ask for it, ignore this email.</p>',
+    text: `Assalamu alaikum ${name},\n\nOpen your account and your waiting list: ${url}\n\nThis link signs you in, so do not share it. It works for 30 days. If you did not ask for it, ignore this email.`,
+  });
+  return true;
 }
 
 /** "3 packages within your budget, from $1,450 per adult" (fits a WhatsApp variable). */
@@ -89,15 +111,20 @@ export async function sendReopened(entry, packages) {
   const matches = matchPackages(packages, entry, { phone: profile?.phone, passports });
   const offers = offersText(matches);
   const name = profile?.first_name || 'there';
+  const token = linkToken(profile, entry);
+  const link = token ? linkUrl(token) : dashboard();
   const intro = !matches.length ? 'Agents are adding their new packages now. Open your dashboard to see them as they arrive.'
     : matches[0].inBudget ? 'These packages are within the budget you gave us:' : 'Nothing is within your budget yet. These are the closest:';
   const [w, e] = await Promise.all([
-    whatsapp('waitlist_umrah_open', entry, profile, { name, offers }),
+    // As above: the older template until WhatsApp approves the one with their link.
+    token && entry.phone_verified_at && templateSid('waitlist_open_link')
+      ? whatsapp('waitlist_open_link', entry, profile, { name, offers, token })
+      : whatsapp('waitlist_umrah_open', entry, profile, { name, offers }),
     email(profile, {
       subject: 'Umrah is open again', preheader: `We have ${offers}.`,
       bodyHtml: P(`Assalamu alaikum ${esc(name)},`) + P('Good news: Umrah is open again. You asked us to tell you.') + P(esc(intro))
-        + packagesHtml(matches) + button(dashboard(), 'See my packages'),
-      text: `Assalamu alaikum ${name},\n\nGood news: Umrah is open again. You asked us to tell you.\n\n${intro}\n${matches.map((m) => `- ${m.name}: ${usd(m.priceUsd)} per adult, ${SITE()}/package/${m.id}`).join('\n')}\n\nSee and book: ${dashboard()}`,
+        + packagesHtml(matches) + button(link, 'See my packages'),
+      text: `Assalamu alaikum ${name},\n\nGood news: Umrah is open again. You asked us to tell you.\n\n${intro}\n${matches.map((m) => `- ${m.name}: ${usd(m.priceUsd)} per adult, ${SITE()}/package/${m.id}`).join('\n')}\n\nSee and book: ${link}`,
     }),
   ]);
   const ok = w.ok || e.ok;

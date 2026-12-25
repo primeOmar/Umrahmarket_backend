@@ -175,14 +175,14 @@ app.use(securityMiddleware.requestLogger);
 
 // Body Parsers
 app.use(express.json({
-  limit: '200mb',
+  limit: '5mb', // files are sent as multipart uploads, which have their own limits
   // Paystack webhooks are authenticated by an HMAC of the exact raw bytes,
   // so keep them, for that one path only. Every other request parses as before.
   verify: (req, _res, buf) => {
     if (req.originalUrl?.startsWith('/api/payments/paystack/webhook')) req.rawBody = buf;
   },
 }));
-app.use(express.urlencoded({ extended: true, limit: '200mb' }));
+app.use(express.urlencoded({ extended: true, limit: '5mb' }));
 
 
 // Validation Error Handler
@@ -232,7 +232,8 @@ app.get('/health', (req, res) => {
   });
 });
 
-app.get('/cors-test', (req, res) => {
+app.get('/cors-test', (req, res, next) => {
+  if (config.env === 'production') return next(); // lists our origins: development only
   res.json({
     success: true,
     message: 'CORS is working!',
@@ -325,7 +326,6 @@ app.get('/', (req, res) => {
       auth: '/api/auth',
       documents: '/api/documents',
       health: '/health',
-      corsTest: '/cors-test'
     },
   });
 });
@@ -351,6 +351,9 @@ app.use((req, res) => {
 // GLOBAL ERROR HANDLER
 // ===========================================
 app.use((err, req, res, next) => {
+  if (err.type === 'entity.too.large') {
+    return res.status(413).json({ success: false, error: 'That is too large to send.' });
+  }
   logger.error('Unhandled error', {
     error: err.message,
     stack: err.stack,

@@ -203,6 +203,7 @@ export const markMessagesAsRead = async (req, res) => {
       .from('messages')
       .update({ is_read: true })
       .in('id', messageIds)
+      .or(`client_id.eq.${userId},agent_id.eq.${userId}`) // only your own conversations
       .neq('sender_id', userId);
 
     if (error) throw error;

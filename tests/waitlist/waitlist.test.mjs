@@ -36,6 +36,7 @@ const confirm = (index = 0, over = {}, user = client) => hit('put', '/passports/
 
 beforeEach(() => {
   resetAll();
+  spies.codes = null;
   db.unique.umrah_waitlist = ['user_id'];
   db.table('profiles').push({ id: USER.id, role: 'client', first_name: 'Amina', last_name: 'Ali', email: 'amina@test.invalid', phone: null, email_verified: true },
     { id: OTHER_USER_ID, role: 'client', first_name: 'Yusuf', email: 'yusuf@test.invalid', phone: '+255712345678', email_verified: true });
@@ -157,7 +158,7 @@ test('reopening: everyone is told once, with packages for their budget', async (
   await join();
   await join({ budgetAmount: 800, budgetCurrency: 'USD', phone: '+254722000000' }, { id: OTHER_USER_ID, role: 'client' });
   db.table('profiles')[1].phone = '+254722000000';
-  assert.deepEqual((await hit('get', '/')).body.packages, []);
+  assert.deepEqual((await hit('get', '/')).body.packages.map((p) => p.inBudget), [true], 'shown before Umrah reopens too');
   const r = await admin('post', '/announce');
   assert.deepEqual([r.body.sent, r.body.failed, r.body.remaining], [2, 0, 0]);
   const mail = (to) => spies.emails.find((m) => m.to === to);
@@ -267,12 +268,110 @@ test('joining opens an account and signs in; the confirmation email waits for th
   await scan(0, { user }); await confirm(0, {}, user);
   assert.equal(spies.emails.length, 1, 'one email: passport received + confirm');
   assert.equal(spies.emails[0].to, 'hawa@test.invalid');
-  assert.match(spies.emails[0].subject, /confirm your account/);
-  const [, token] = spies.emails[0].text.match(/\/verify-email\?token=([0-9a-f]{64})&next=waitlist/);
-  const { hashToken } = await appModule('services/emailVerification.service.js');
-  assert.equal(p.email_verify_token_hash, hashToken(token));
+  assert.match(spies.emails[0].subject, /open your account/);
+  const token = tokenIn(spies.emails[0]);
   assert.ok(spies.emails[0].bodyHtml.includes(token));
+  assert.doesNotMatch(spies.emails[0].text, /verify-email/, 'no separate confirmation link');
   assert.ok(!JSON.stringify(r.body).includes('password'));
+});
+
+const tokenIn = (mail) => mail.text.match(/\/umrah-waitlist\/open\/([\w-]+)/)?.[1];
+const openLink = (token) => hit('post', '/open', { user: undefined, body: { token } });
+async function joinedWithPassport() {
+  const { user } = (await joinNew()).body;
+  await scan(0, { user }); await confirm(0, {}, user);
+  return { user, token: tokenIn(spies.emails[0]) };
+}
+
+test('the link activates the account, signs in, and works again until there is a password', async () => {
+  const { user, token } = await joinedWithPassport();
+  for (let i = 0; i < 2; i++) {
+    const r = await openLink(token);
+    assert.equal(r.statusCode, 200, JSON.stringify(r.body));
+    assert.ok(r.body.accessToken && r.body.refreshToken && r.cookies.access_token);
+    assert.deepEqual([r.body.user.id, r.body.user.emailVerified, r.body.role], [user.id, true, 'client']);
+  }
+  assert.equal(profile(user.id).email_verified, true);
+  assert.equal((await hit('post', '/password', { user, body: { password: 'Strong#Pass123' } })).statusCode, 200);
+  const after = await openLink(token);
+  assert.deepEqual([after.statusCode, after.body.code, after.body.accessToken], [409, 'SIGN_IN', undefined]);
+});
+
+test('a changed, expired or foreign link opens nothing', async (t) => {
+  const { user, token } = await joinedWithPassport();
+  const other = Buffer.from(OTHER_USER_ID).toString('base64url') + token.slice(-51);
+  for (const bad of [undefined, '', 'x', {}, 'a'.repeat(400), `${token.slice(0, -1)}${token.endsWith('A') ? 'B' : 'A'}`, other]) {
+    assert.deepEqual([(await openLink(bad)).body.code], ['INVALID_LINK']);
+  }
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 31 * 86400e3 });
+  const old = await call(routeHandler(routes.default, 'post', '/open'), { body: { token } });
+  t.mock.timers.reset();
+  assert.equal(old.body.code, 'INVALID_LINK');
+  // The number was mistyped and corrected: the link sent to the wrong phone stops working.
+  await join({ phone: '+254722999888' }, user);
+  assert.equal((await openLink(token)).body.code, 'INVALID_LINK');
+  assert.equal(profile(user.id).email_verified, false);
+});
+
+test('asking for the link again emails the same kind of link, and gives nothing away', async () => {
+  const { user, token } = await joinedWithPassport();
+  const ask = (email) => hit('post', '/link', { user: undefined, body: { email } });
+  assert.deepEqual((await ask('nobody@test.invalid')).body, (await ask('hawa@test.invalid')).body);
+  assert.equal(spies.emails.length, 2);
+  assert.equal((await openLink(tokenIn(spies.emails[1]))).statusCode, 200);
+  await ask('hawa@test.invalid');
+  assert.equal(spies.emails.length, 2, 'not again within a minute');
+  // No password yet, so "sign in" would be a dead end: they get the link.
+  assert.equal((await joinNew()).body.code, 'CONFIRM_SENT');
+  assert.equal((await openLink(token)).statusCode, 200);
+  list()[0].needs_password = false;
+  profile(user.id).email_verify_last_sent_at = null;
+  await ask('hawa@test.invalid');
+  assert.equal(spies.emails.length, 2, 'they have a password now');
+  assert.equal((await joinNew()).body.code, 'EMAIL_EXISTS');
+});
+
+test('a WhatsApp number is proven with a code before anything is saved', async () => {
+  spies.codes = { sent: [], right: '123456' };
+  const refused = await joinNew();
+  assert.deepEqual([refused.statusCode, refused.body.code, spies.authCalls.length, list().length], [409, 'PHONE_CODE_REQUIRED', 0, 0]);
+  const send = (phone) => hit('post', '/code', { user: undefined, body: { phone } });
+  const check = (phone, code) => hit('post', '/code/check', { user: undefined, body: { phone, code } });
+  assert.equal((await send('12')).statusCode, 400);
+  assert.equal((await send('0712345678')).body.required, true);
+  assert.deepEqual(spies.codes.sent, ['+254712345678']);
+  assert.equal((await check('0712345678', '000000')).body.code, 'WRONG_CODE');
+  const { proof } = (await check('0712345678', '123 456')).body;
+  // A proof is for one number only, and cannot be altered.
+  for (const over of [{ phone: '0722000111', phoneProof: proof }, { phoneProof: `9${proof}` }, { phoneProof: 'x' }, { phoneProof: {} }]) {
+    assert.equal((await joinNew(over)).body.code, 'PHONE_CODE_REQUIRED');
+  }
+  const { user } = (await joinNew({ phoneProof: proof })).body;
+  assert.ok(list()[0].phone_verified_at);
+  // Other changes need no new code; a new number does, and corrects the account too.
+  assert.equal((await join({ budgetAmount: 210000 }, user)).body.entry.phoneProven, true);
+  assert.equal((await join({ phone: '0722000111' }, user)).body.code, 'PHONE_CODE_REQUIRED');
+  await send('0722000111');
+  const second = (await check('0722000111', '123456')).body.proof;
+  assert.equal((await join({ phone: '0722000111', phoneProof: second }, user)).body.phoneSaved, true);
+  assert.equal(profile(user.id).phone, '+254722000111');
+});
+
+test('codes: a daily limit per number, a clear message when one cannot be sent, and no block when they are not set up', async () => {
+  spies.codes = null;
+  const send = () => hit('post', '/code', { user: undefined, body: { phone: '0712345678' } });
+  assert.equal((await send()).body.required, false);
+  spies.codes = { sent: [], right: '1', fail: true };
+  assert.equal((await send()).body.code, 'CODE_NOT_SENT');
+  spies.codes.fail = false;
+  for (let i = 0; i < 4; i++) assert.equal((await send()).statusCode, 200);
+  assert.equal((await send()).statusCode, 429);
+});
+
+test('packages above the budget are listed after the ones within it', () => {
+  const p = (id, price) => ({ id, name: id, price, price_tiers: { adult: price }, available_from: futureDate(30) });
+  const entry = { budget_usd: 1500, travel_when: 'asap', phone: '+254712345678' };
+  assert.deepEqual(svc.packagesFor([p('dear', 3000), p('fits', 1400), p('near', 1600)], entry).map((m) => [m.id, m.inBudget]), [['fits', true], ['near', false], ['dear', false]]);
 });
 
 test('a confirmed account (Google) gets no confirmation link', async () => {
@@ -310,7 +409,7 @@ test('a password is created once, and only after the email is confirmed', async 
   assert.match((await set('Strong#Pass123')).body.message, /Confirm your email/);
   profile(user.id).email_verified = true;
   assert.equal((await set('short')).statusCode, 400);
-  assert.deepEqual((await hit('get', '/', { user })).body.account, { email: 'hawa@test.invalid', confirmed: true, needsPassword: true });
+  assert.deepEqual((await hit('get', '/', { user })).body.account, { email: 'hawa@test.invalid', confirmed: true, needsPassword: true, linkOnWhatsApp: false, codesReady: false });
   assert.equal((await set('Strong#Pass123')).statusCode, 200);
   assert.deepEqual(spies.authCalls.at(-1), ['update', { id: user.id, password: 'Strong#Pass123' }]);
   assert.equal((await set('Another#Pass123')).statusCode, 409);

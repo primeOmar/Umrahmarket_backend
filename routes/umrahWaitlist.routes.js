@@ -1,8 +1,11 @@
 // routes/umrahWaitlist.routes.js — the Umrah waiting list
 // Anyone, base /api/waitlist:
 //   POST   /join              details + name and email: opens the account and signs in
+//   POST   /code { phone }           sends a WhatsApp code; POST /code/check { phone, code } returns the proof to save with
+//   POST   /link { email }    emails that link again
+//   POST   /open { token }    the link in our email and WhatsApp: activates the account and signs in
 // Pilgrim, base /api/waitlist (signed-in clients, email confirmed or not):
-//   GET    /                  my entry, saved passports and, once Umrah is open, packages for my budget
+//   GET    /                  my entry, saved passports, and packages within and above my budget
 //   PUT    /                  join or change my details
 //   DELETE /                  leave: deletes the entry and saved passports
 //   POST   /passports/:index/scan   multipart "passport": reads the photo, returns the details
@@ -20,11 +23,14 @@ import { requireAuth, requireUserType } from '../middleware/auth.middleware.js';
 import { uploadRateLimiter } from '../middleware/security.middleware.js';
 import { parsePassportImage, validatePassportFile, getPassportSignedUrl } from '../middleware/uploads/PassportUpload.js';
 import {
-  WaitlistError, confirmPassport, entryOf, entryView, leaveWaitlist, matchPackages, must, openPackages,
-  passportView, passportsOf, removePassport, saveEntry, scanPassport, travellersOf,
+  WaitlistError, confirmPassport, entryOf, entryView, leaveWaitlist, must, openPackages,
+  packagesFor, passportView, passportsOf, removePassport, saveEntry, scanPassport, travellersOf,
 } from '../services/umrahWaitlist.service.js';
 import { announceBatch, announceOne, notifyPassportReceived } from '../services/umrahWaitlistNotify.service.js';
-import { accountView, createPassword, joinWithNewAccount, startSession } from '../services/umrahWaitlistAccount.service.js';
+import { accountView, createPassword, joinWithNewAccount, requestLink, startSession } from '../services/umrahWaitlistAccount.service.js';
+import { openLink } from '../services/umrahWaitlistLink.service.js';
+import { checkCode, codesReady, sendCode } from '../services/umrahWaitlistPhone.service.js';
+import { templateSid } from '../services/whatsappNotify.js';
 import { WAITLIST_FILTERS, askForNewPhoto, listWaitlist, loadPassport, markPassportOk } from '../services/umrahWaitlistAdmin.service.js';
 
 const run = (what, fn, status = 200) => async (req, res) => {
@@ -44,10 +50,21 @@ const limiter = rateLimit({ windowMs: 60_000, max: 30, standardHeaders: true, le
 // Generous: a mosque or office sharing one connection may sign up many people.
 const joinLimiter = rateLimit({ windowMs: 15 * 60_000, max: 40, standardHeaders: true, legacyHeaders: false, message: { success: false, message: 'Too many sign-ups from this connection. Please try again in 15 minutes.' } });
 
+const codeLimiter = rateLimit({ windowMs: 15 * 60_000, max: 40, standardHeaders: true, legacyHeaders: false, message: { success: false, message: 'Too many codes from this connection. Please try again in 15 minutes.' } });
+const checkLimiter = rateLimit({ windowMs: 15 * 60_000, max: 100, standardHeaders: true, legacyHeaders: false, message: { success: false, message: 'Too many tries from this connection. Please try again in 15 minutes.' } });
+
+router.post('/code', codeLimiter, run('send the code', (req) => sendCode(req.body?.phone, req.ip)));
+router.post('/code/check', checkLimiter, run('check the code', (req) => checkCode(req.body?.phone, req.body?.code)));
 router.post('/join', joinLimiter, run('add you to the list', async (req, res) => {
   const user = await joinWithNewAccount(req.body, req.ip);
   return { user, ...startSession(res, user) };
 }, 201));
+
+router.post('/link', joinLimiter, run('send the link', async (req) => { await requestLink(req.body?.email); return {}; }));
+router.post('/open', joinLimiter, run('open your waiting list', async (req, res) => {
+  const user = await openLink(req.body?.token, req.ip);
+  return { role: user.role, user, ...startSession(res, user) };
+}));
 
 router.use(requireAuth, requireUserType(['client']));
 
@@ -58,10 +75,12 @@ const index = (req) => {
 
 async function mine(req) {
   const entry = await entryOf(req.user.id);
-  const account = await accountView(req.user.id, entry);
+  const account = { ...(await accountView(req.user.id, entry)), linkOnWhatsApp: !!entry?.phone_verified_at && !!templateSid('waitlist_activate'), codesReady: codesReady() };
   if (!entry) return { account, entry: null, passports: [], packages: [] };
   const passports = await passportsOf(req.user.id);
-  const packages = entry.reopened_notified_at ? matchPackages(await openPackages(), entry, { phone: req.user.phone, passports, limit: 6 }) : [];
+  // Shown before Umrah reopens too. Their details must load even if this fails.
+  const packages = await openPackages().then((all) => packagesFor(all, entry, { phone: req.user.phone, passports }))
+    .catch((err) => { logger.error('[waitlist] packages not loaded', { error: err.message }); return []; });
   return {
     account, entry: entryView(entry), packages,
     passports: passports.filter((p) => p.verification_status !== 'draft' && p.traveler_index < travellersOf(entry)).map((p) => passportView(p, entry.travel_when)),

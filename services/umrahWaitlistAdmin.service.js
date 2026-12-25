@@ -1,4 +1,5 @@
 // services/umrahWaitlistAdmin.service.js — Superadmin → Umrah Waiting List
+import { codesReady } from './umrahWaitlistPhone.service.js';
 import { supabaseAdmin } from '../config/supabase.js';
 import { notifyUser } from './passportReview.service.js';
 import { notifyProfile, templateSid } from './whatsappNotify.js';
@@ -44,7 +45,7 @@ export async function listWaitlist({ filter = 'all', page = 1, search = '' } = {
     passports: entries.reduce((n, e) => n + saved(e), 0),
     medianBudgetUsd: budgets.length ? budgets[Math.floor((budgets.length - 1) / 2)] : null,
     months: Object.entries(months).map(([when, people]) => ({ when, people })).sort((a, b) => b.people - a.people).slice(0, 6),
-    whatsappReady: { received: !!templateSid('waitlist_passport_received'), open: !!templateSid('waitlist_umrah_open') },
+    whatsappReady: { received: !!templateSid('waitlist_passport_received'), open: !!templateSid('waitlist_umrah_open'), links: !!templateSid('waitlist_activate') && !!templateSid('waitlist_open_link'), codes: codesReady() },
   };
 
   let rows = entries.filter(is[filter]);

@@ -10,6 +10,8 @@ import logger, { logSecurityEvent } from '../config/logger.js';
 import { generateAccessToken, generateRefreshToken } from '../middleware/auth.middleware.js';
 import { passwordStrengthValidator } from '../middleware/validation.middleware.js';
 import { EMAIL_VERIFY_RESEND_COOLDOWN_MS, issueVerificationEmail } from './emailVerification.service.js';
+import { sendLinkEmail } from './umrahWaitlistNotify.service.js';
+import { phoneProvenAt } from './umrahWaitlistPhone.service.js';
 import { WaitlistError, cleanEntry, entryOf, must, saveEntry } from './umrahWaitlist.service.js';
 
 const name = (v) => String(v ?? '').replace(/[<>]/g, '').replace(/\s+/g, ' ').trim().slice(0, 60);
@@ -25,14 +27,37 @@ async function accountByEmail(typed, normal) {
   return null;
 }
 
+const askedJustNow = (account) => Date.now() - (Date.parse(account.email_verify_last_sent_at ?? '') || 0) < EMAIL_VERIFY_RESEND_COOLDOWN_MS;
+
+/** Emails the waiting-list link, at most once a minute. False when they should simply sign in. */
+async function emailLink(account) {
+  const entry = account.role === 'client' ? await entryOf(account.id) : null;
+  if (!entry || (account.email_verified && !entry.needs_password)) return false;
+  if (!askedJustNow(account)) {
+    must(await supabaseAdmin.from('profiles').update({ email_verify_last_sent_at: new Date().toISOString() }).eq('id', account.id));
+    await sendLinkEmail(account, entry);
+  }
+  return true;
+}
+
+/** "Send me a new link". The answer never says whether the email is on the list. */
+export async function requestLink(rawEmail) {
+  const typed = String(rawEmail ?? '').trim().toLowerCase();
+  if (typed.length > 100 || !validatorLib.isEmail(typed)) throw new WaitlistError('Enter a valid email address.');
+  const account = await accountByEmail(typed, validatorLib.normalizeEmail(typed) || typed);
+  if (account) await emailLink(account);
+}
+
 /**
  * An email that already has an account never gets a session here: the owner
  * signs in, or opens the link we email them if they never confirmed it.
  */
 async function refuseExisting(account) {
+  if (await emailLink(account)) {
+    throw new WaitlistError('You are already on the waiting list. We have emailed you a link: open it to see your details.', 409, 'CONFIRM_SENT');
+  }
   if (account.role === 'client' && !account.email_verified) {
-    const last = account.email_verify_last_sent_at ? new Date(account.email_verify_last_sent_at).getTime() : 0;
-    if (Date.now() - last >= EMAIL_VERIFY_RESEND_COOLDOWN_MS) {
+    if (!askedJustNow(account)) {
       await issueVerificationEmail({ userId: account.id, email: account.email, firstName: account.first_name, next: 'waitlist' });
     }
     throw new WaitlistError('You already have an account with this email. We have sent you a link: open it to confirm your account and continue.', 409, 'CONFIRM_SENT');
@@ -49,6 +74,7 @@ export async function joinWithNewAccount(body = {}, ip) {
   if (typed.length > 100 || !validatorLib.isEmail(typed)) throw new WaitlistError('Enter a valid email address.');
   const email = validatorLib.normalizeEmail(typed) || typed; // the same rule as registration and login
   const entry = await cleanEntry(body); // before an account exists
+  phoneProvenAt(entry.phone, body.phoneProof);
 
   const existing = await accountByEmail(typed, email);
   if (existing) await refuseExisting(existing);

@@ -15,6 +15,8 @@
  *
  * While a booked trip has not finished, deletion is refused: the agent (or
  * the pilgrims, for an agent) still need the account for that trip.
+ * It is also refused while we hold the person's money: savings, or a package
+ * being paid in bits.
  */
 import { supabaseAdmin } from '../config/supabase.js';
 import logger from '../config/logger.js';
@@ -83,6 +85,19 @@ async function unfinishedTrips(userId, role) {
   return (bookings ?? []).filter((b) => !tripOver(b));
 }
 
+/** Money we hold for this person that is not yet spent on a booking. */
+async function moneyHeld(userId) {
+  const tableMissing = (r) => ['42P01', 'PGRST205'].includes(r.error?.code);
+  const [savings, plans] = await Promise.all([
+    supabaseAdmin.from('savings_accounts').select('balance_kes').eq('user_id', userId),
+    supabaseAdmin.from('deposit_plans').select('paid_kes').eq('user_id', userId).in('status', ['ACTIVE', 'OVERDUE']),
+  ]);
+  const saved = tableMissing(savings) ? [] : await check(savings, 'savings balance');
+  const paid = tableMissing(plans) ? [] : await check(plans, 'payment plans');
+  return [...(saved ?? []).map((r) => r.balance_kes), ...(paid ?? []).map((r) => r.paid_kes)]
+    .reduce((sum, v) => sum + (Number(v) || 0), 0);
+}
+
 export async function deleteAccount({ userId, role }) {
   if (role !== 'client' && role !== 'agent') {
     throw fail(403, 'NOT_ALLOWED', 'This account cannot be deleted here.');
@@ -96,6 +111,15 @@ export async function deleteAccount({ userId, role }) {
       role === 'agent'
         ? `Pilgrims have ${open.length} booked trip${open.length === 1 ? '' : 's'} with you that ${open.length === 1 ? 'has' : 'have'} not finished. You can delete your account once ${open.length === 1 ? 'it is' : 'they are'} over.`
         : 'You have a booked trip that has not finished. You can delete your account after you return.',
+    );
+  }
+
+  const held = await moneyHeld(userId);
+  if (held > 0) {
+    throw fail(
+      409,
+      'MONEY_HELD',
+      `We still hold KES ${held.toLocaleString('en-KE')} for you. Use it for a booking, or write to support@umrahmarket.net about getting it back, before you delete your account.`,
     );
   }
 

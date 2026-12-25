@@ -319,7 +319,7 @@ export const verifyPassportImage = async (req, res) => {
     }
 
     logger.info('Starting passport verification', {
-      userId, packageId, travelerIndex, passportNumber: `${passportNumber.substring(0, 3)}***`,
+      userId, packageId, travelerIndex,
       fileSize: req.passportFile.buffer.length,
     });
 
@@ -401,7 +401,7 @@ export const verifyPassportImage = async (req, res) => {
     const validity = evaluateExpiry(passportExpiry, travelDate, minExpiry);
     if (!validity.valid) {
       logger.info('Passport expiry check failed', {
-        userId, packageId, travelerIndex, reason: validity.reason, passportExpiry,
+        userId, packageId, travelerIndex, reason: validity.reason,
       });
       await upsertVerification({
         userId, packageId, travelerIndex, status: 'expired_passport', verified: false,
@@ -448,7 +448,6 @@ export const verifyPassportImage = async (req, res) => {
       });
       logger.info('OCR comparison result', {
         userId, packageId, travelerIndex, score: comparison.score, matched: comparison.matched,
-        details: comparison.details,
       });
     } else {
       logger.warn('OCR confidence too low or extraction failed', {
@@ -544,13 +543,6 @@ export const verifyPassportImage = async (req, res) => {
       body: {
         packageId: req.body?.packageId,
         travelerIndex: req.body?.travelerIndex,
-        passportNumber: req.body?.passportNumber,
-        passportCountry: req.body?.passportCountry,
-        passportExpiry: req.body?.passportExpiry,
-        surname: req.body?.surname,
-        givenNames: req.body?.givenNames,
-        dateOfBirth: req.body?.dateOfBirth,
-        nationality: req.body?.nationality,
       },
     });
     return res.status(500).json({ success: false, error: errorMessage, ref: debugRef });
@@ -1162,7 +1154,6 @@ export async function saveFacePhoto(req, res) {
     logger.info('Dedicated face photo uploaded', {
       userId, packageId, key: facePhoto.key, travelerIndex,
       boundToVerificationId: targetRow.id,
-      boundToName: targetName, // audit trail: exactly who this photo was attached to
     });
 
     // Patch only the targeted traveler's face photo fields.

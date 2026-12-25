@@ -1,4 +1,5 @@
 import nodemailer from 'nodemailer';
+import { escapeEmailHtml as esc } from '../../services/email.service.js';
 
 /**
  * chatMailer.js — agent email notifications for the public website chat.
@@ -43,12 +44,12 @@ export const notifyAgents = async (conversation, questionText) => {
       html: `
         <div style="font-family:Arial,sans-serif;max-width:520px">
           <h2 style="color:#16a34a;margin-bottom:4px">New website chat message</h2>
-          <p style="margin:2px 0"><strong>Visitor:</strong> ${conversation.visitor_name}</p>
-          <p style="margin:2px 0"><strong>Phone:</strong> ${conversation.visitor_phone}</p>
-          <p style="margin:2px 0"><strong>Email:</strong> ${conversation.visitor_email}</p>
-          ${conversation.page_url ? `<p style="margin:2px 0"><strong>Page:</strong> ${conversation.page_url}</p>` : ''}
+          <p style="margin:2px 0"><strong>Visitor:</strong> ${esc(conversation.visitor_name)}</p>
+          <p style="margin:2px 0"><strong>Phone:</strong> ${esc(conversation.visitor_phone)}</p>
+          <p style="margin:2px 0"><strong>Email:</strong> ${esc(conversation.visitor_email)}</p>
+          ${conversation.page_url ? `<p style="margin:2px 0"><strong>Page:</strong> ${esc(conversation.page_url)}</p>` : ''}
           <div style="background:#f3f4f6;border-radius:8px;padding:12px;margin:12px 0">
-            ${String(questionText).replace(/</g, '&lt;')}
+            ${esc(questionText)}
           </div>
           <p>Reply from the superadmin dashboard &rarr; <strong>Public Chat</strong> tab.</p>
         </div>`,
