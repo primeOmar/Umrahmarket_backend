@@ -1,6 +1,9 @@
 // Blog: layouts, saving before the SQL is run, reading time and "read next".
 import { test, mock, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import sharp from 'sharp';
+
+process.env.CLOUDFLARE_R2_PUBLIC_URL = 'https://cdn.test';
 
 const APP = (p) => new URL(`../../${p}`, import.meta.url).href;
 let rows = [];
@@ -43,7 +46,7 @@ const open = (await import(APP('routes/blog.public.routes.js'))).default;
 
 async function hit(router, method, path, { body = {}, params = {}, query = {}, agent = 'Mozilla/5.0 Chrome' } = {}) {
   const layer = router.stack.find((l) => l.route?.path === path && l.route.methods[method]);
-  const res = { statusCode: 200, status(c) { this.statusCode = c; return this; }, json(b) { this.body = b; return this; } };
+  const res = { statusCode: 200, headers: {}, status(c) { this.statusCode = c; return this; }, set(k, v) { Object.assign(this.headers, typeof k === 'string' ? { [k]: v } : k); return this; }, redirect(c, u) { this.statusCode = c; this.to = u; return this; }, send(b) { this.body = b; return this; }, json(b) { this.body = b; return this; } };
   await layer.route.stack.at(-1).handle({ body, params, query, get: () => agent, superadmin: { id: 'sa' } }, res);
   return res;
 }
@@ -93,4 +96,28 @@ test('views: readers count, several at once all count, robots and page loads do 
   await hit(open, 'get', '/:slug', { params: { slug: 'a' } });
   assert.equal(rows[0].view_count, 4);
   assert.equal((await view('d')).statusCode, 404);
+});
+
+test('sharing photo: any cover becomes a light 1200x630 JPEG, drawn once; other cases are safe', async (t) => {
+  // Noise is the hardest picture to make small.
+  const noise = (width, height) => sharp({ create: { width, height, channels: 3, background: '#888', noise: { type: 'gaussian', mean: 128, sigma: 60 } } }).jpeg({ quality: 95 }).toBuffer();
+  const files = { 'https://cdn.test/wide.jpg': await noise(3840, 2160), 'https://cdn.test/tall.jpg': await noise(1080, 1350), 'https://cdn.test/bad.jpg': Buffer.from('not a photo') };
+  const asked = [];
+  t.mock.method(globalThis, 'fetch', async (u) => { asked.push(String(u)); return new Response(files[u], { status: files[u] ? 200 : 404 }); });
+  const add = (slug, cover_image_url, status = 'published') => rows.push({ id: slug, slug, status, cover_image_url });
+  add('wide', 'https://cdn.test/wide.jpg'); add('tall', 'https://cdn.test/tall.jpg'); add('bad', 'https://cdn.test/bad.jpg');
+  add('else', 'https://elsewhere.test/x.jpg'); add('none', null); add('draft', 'https://cdn.test/wide.jpg', 'draft');
+  const get = (slug) => hit(open, 'get', '/share/:file', { params: { file: `${slug}.jpg` } });
+  for (const slug of ['wide', 'tall', 'wide']) {
+    const r = await get(slug);
+    const { width, height, format } = await sharp(r.body).metadata();
+    assert.deepEqual([r.statusCode, width, height, format, r.headers['Content-Type']], [200, 1200, 630, 'jpeg', 'image/jpeg']);
+    assert.ok(r.body.length < 300 * 1024, `${slug}: ${r.body.length}`);
+  }
+  assert.equal(asked.filter((u) => u.endsWith('wide.jpg')).length, 1);
+  const bad = await get('bad');
+  assert.deepEqual([bad.statusCode, bad.to], [302, 'https://cdn.test/bad.jpg']);
+  assert.equal((await get('else')).to, 'https://elsewhere.test/x.jpg');
+  assert.ok(!asked.some((u) => u.includes('elsewhere')));
+  for (const slug of ['none', 'draft', 'missing']) assert.equal((await get(slug)).statusCode, 404);
 });

@@ -1,6 +1,8 @@
 import express from 'express';
 import rateLimit from 'express-rate-limit';
 import { supabaseAdmin as supabase } from '../config/supabase.js';
+import logger from '../config/logger.js';
+import { shareImageFor } from '../services/blogShareImage.service.js';
 
 const router = express.Router();
 
@@ -72,6 +74,36 @@ router.get('/:slug', async (req, res) => {
     return res.json({ success: true, data: { ...data, related: next } });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Failed to fetch post' });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// GET /blog/share/:slug.jpg — the photo shown when the post is shared. The
+// website serves it as /share/blog/:slug.jpg?v=…, where v changes with the cover.
+// ─────────────────────────────────────────────────────────────────────────────
+router.get('/share/:file', async (req, res) => {
+  const slug = req.params.file.replace(/\.jpg$/, '');
+  try {
+    const { data: post, error } = await supabase
+      .from('blog_posts').select('cover_image_url').eq('slug', slug).eq('status', 'published').maybeSingle();
+    if (error) throw error;
+    if (!/^https:\/\//.test(post?.cover_image_url || '')) return res.status(404).json({ success: false, message: 'No photo' });
+
+    const image = await shareImageFor(post.cover_image_url).catch((err) => {
+      logger.error('Blog share photo failed', { slug, error: err.message });
+      return null;
+    });
+    // Better a heavy photo than none.
+    if (!image) return res.set('Cache-Control', 'public, max-age=300').redirect(302, post.cover_image_url);
+    res.set({
+      'Content-Type': 'image/jpeg',
+      'Cache-Control': 'public, max-age=86400',
+      'CDN-Cache-Control': 'public, max-age=2592000',
+      'Cross-Origin-Resource-Policy': 'cross-origin',
+    });
+    return res.send(image);
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Photo not available' });
   }
 });
 
